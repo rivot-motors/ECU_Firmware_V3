@@ -56,6 +56,7 @@ osMessageQueueId_t vcuCommandQueue;
 osMessageQueueId_t actuatorCommandQueue;
 osMessageQueueId_t uartRxQueue;
 
+
 /* Task Attributes */
 const osThreadAttr_t bridgeTask_attr = {
     .name = "CanUartBridge", .stack_size = 512 * 4, .priority = osPriorityHigh};
@@ -76,6 +77,8 @@ const osThreadAttr_t bridgeTask_attr = {
 void MX_FREERTOS_Init(void) {
   /* Initialize thread-safe printf mutex FIRST, before any task can call printf */
   printf_mutex_init();
+  
+
   /* ======================================================================= */
   /* 1. CREATE RTOS MESSAGE QUEUES                                           */
   /* ======================================================================= */

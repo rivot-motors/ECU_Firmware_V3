@@ -24,6 +24,10 @@ extern osMessageQueueId_t canRxQueue;
  * message */
 volatile uint32_t last_charger_msg_time = 0;
 
+/* Global variable to track the last time the BMS sent a charge permission
+ * message */
+volatile uint32_t last_bms_msg_time = 0;
+
 /* Tracks whether CAN1 is intentionally active (gun plugged in).
  * Set/cleared by HAL_GPIO_EXTI_Callback in main.c */
 extern volatile uint8_t can1_is_running;
@@ -31,6 +35,8 @@ extern volatile uint8_t can1_is_running;
 /* Lighting state variables from ecu_tasks.c — used for welding detection alert
  */
 extern volatile uint8_t turn_signal_status;
+extern osMutexId_t State_Mutex01Handle;
+volatile bool charger_hardware_fault = false;
 extern volatile uint8_t custom_blink_target;
 extern uint32_t cycle_count;
 
@@ -159,8 +165,8 @@ void CanHealthMonitorTask(void *argument) {
     /* Condition 1: Physical connection (CP and AUX2 shorted together, pulling
      * CP_LINE_DETECT_Pin (PB7) LOW) */
     bool condition_physical =
-        (HAL_GPIO_ReadPin(CP_LINE_DETECT_GPIO_Port,
-                          CP_LINE_DETECT_Pin) == GPIO_PIN_RESET);
+        (HAL_GPIO_ReadPin(CP_LINE_DETECT_GPIO_Port, CP_LINE_DETECT_Pin) ==
+         GPIO_PIN_RESET);
 
     /* --- CAN1 Power Management (Bounce-Proof) --- */
     if (condition_physical && !can1_is_running) {
@@ -182,12 +188,23 @@ void CanHealthMonitorTask(void *argument) {
 #ifdef CONTACTOR_TEST_MODE
     bool condition_can = true; /* BYPASSED for hardware testing */
 #else
-    bool condition_can = (last_charger_msg_time != 0) &&
-                         (HAL_GetTick() - last_charger_msg_time < 2500);
+    /* Charger must send a heartbeat every ~1000ms. We timeout at 2500ms */
+    bool charger_ok = (last_charger_msg_time != 0) &&
+                      (HAL_GetTick() - last_charger_msg_time < 2500);
+
+    /* BMS must send a heartbeat periodically. We timeout at 3000ms */
+    bool bms_ok =
+        (last_bms_msg_time != 0) && (HAL_GetTick() - last_bms_msg_time < 3000);
+
+    /* BOTH must be healthy to allow charging! */
+    bool condition_can = charger_ok && bms_ok && !charger_hardware_fault;
 #endif
 
     /* Re-close cooldown: wait 500ms before re-closing */
     static uint32_t contactor_last_open_time = 0;
+    static uint32_t contactor_last_close_time = 0;
+    static bool has_alerted_fail_close = false;
+
     bool cooldown_elapsed = (HAL_GetTick() - contactor_last_open_time >= 500);
     /* Evaluate the check */
     /* Block contactor closing permanently if a weld
@@ -213,6 +230,7 @@ void CanHealthMonitorTask(void *argument) {
         HAL_GPIO_WritePin(HV_CONTACTOR_GPIO_Port, HV_CONTACTOR_Pin,
                           GPIO_PIN_SET);
         virtual_contactor_closed = true;
+        contactor_last_close_time = HAL_GetTick();
       }
     } else {
       if (virtual_contactor_closed) {
@@ -223,8 +241,15 @@ void CanHealthMonitorTask(void *argument) {
         printf("\r\n[SAFETY CRITICAL] CONDITION LOST!\r\n");
         printf("[SAFETY] OPENING HV CONTACTOR MOSFET IMMEDIATELY (PB5 = "
                "LOW)!\r\n");
-        if (!condition_can)
-          printf("         -> Reason: Lost CAN ID 0x18FF50E5 (Timeout)\r\n");
+        if (!condition_can) {
+          if (!charger_ok)
+            printf("         -> Reason: Lost Charger Heartbeat in CAN1\\r\\n");
+          if (!bms_ok)
+            printf("         -> Reason: Lost BMS Heartbeat in CAN2\\r\\n");
+          if (charger_hardware_fault)
+            printf("         -> Reason: Charger reported internal HARDWARE "
+                   "FAULT\\r\\n");
+        }
         if (!condition_physical)
           printf(
               "         -> Reason: Gun unplugged (CP/AUX2 disconnected)\r\n");
@@ -233,6 +258,30 @@ void CanHealthMonitorTask(void *argument) {
                           GPIO_PIN_RESET);
         virtual_contactor_closed = false;
         contactor_last_open_time = HAL_GetTick(); /* Start cooldown timer */
+      }
+    }
+
+    /* =====================================================================
+     * CONTACTOR FAIL-TO-CLOSE DETECTION
+     * ---------------------------------------------------------------------
+     * If we commanded it ON, but PB3 reads HIGH (Open), the coil is broken!
+     * We wait 1000ms after commanding close to avoid false positives.
+     * ===================================================================== */
+    if (virtual_contactor_closed &&
+        (HAL_GetTick() - contactor_last_close_time > 1000)) {
+      GPIO_PinState feedback = HAL_GPIO_ReadPin(CONTACTOR_FEEDBACK_GPIO_Port,
+                                                CONTACTOR_FEEDBACK_Pin);
+      if (feedback == GPIO_PIN_SET) {
+        if (!has_alerted_fail_close) {
+          printf("\r\n[FAULT] CONTACTOR FAILED TO CLOSE! Power is NOT "
+                 "flowing!\r\n");
+          printf("[FAULT] Check coil wiring, 12V supply, or contactor "
+                 "health.\r\n\r\n");
+          has_alerted_fail_close = true;
+        }
+      } else {
+        if (has_alerted_fail_close)
+          has_alerted_fail_close = false;
       }
     }
 
@@ -255,8 +304,8 @@ void CanHealthMonitorTask(void *argument) {
     if (!virtual_contactor_closed &&
         (HAL_GetTick() - contactor_last_open_time > 2000)) {
       /* Sample mirror auxiliary contact on PB3 */
-      GPIO_PinState feedback =
-          HAL_GPIO_ReadPin(CONTACTOR_FEEDBACK_GPIO_Port, CONTACTOR_FEEDBACK_Pin);
+      GPIO_PinState feedback = HAL_GPIO_ReadPin(CONTACTOR_FEEDBACK_GPIO_Port,
+                                                CONTACTOR_FEEDBACK_Pin);
       if (feedback == GPIO_PIN_RESET) {
         if (!has_alerted_welding) {
           printf("\r\n[FATAL] CONTACTOR WELDING DETECTED! HV IS PERMANENTLY"
@@ -265,11 +314,13 @@ void CanHealthMonitorTask(void *argument) {
                  " serviced immediately!\r\n\r\n");
 
           /* Flash both indicators 10 times as a visible danger warning. */
+          osMutexAcquire(State_Mutex01Handle, osWaitForever);
           if (turn_signal_status != 4) {
             cycle_count = 0;
             custom_blink_target = 10;
             turn_signal_status = 4;
           }
+          osMutexRelease(State_Mutex01Handle);
 
           /* Mark as alerted so it doesn't repeat for the rest of the boot
            * cycle
@@ -380,10 +431,13 @@ void CanToUartBridgeTask(void *argument) {
 
           if (status_flags == 0x00) {
             printf("Status: OK\r\n");
+            charger_hardware_fault = false;
           } else {
             printf("Faults: ");
-            if (status_flags & (1 << 0))
+            if (status_flags & (1 << 0)) {
               printf("[HW_FAIL] ");
+              charger_hardware_fault = true;
+            }
             if (status_flags & (1 << 1))
               printf("[OVER_TEMP] ");
             if (status_flags & (1 << 2))
@@ -434,6 +488,8 @@ void CanToUartBridgeTask(void *argument) {
        */
       else if (msg.bus == 2 && can_id == 0x1806E5F4 && msg.header.DLC == 8) {
 
+        // UPDATE OUR BMS SAFETY TIMESTAMP
+        last_bms_msg_time = HAL_GetTick();
         /* Only forward to Charger if CAN1 is intentionally running (gun
          * plugged in). Using the volatile flag instead of MSR polling to
          * avoid race conditions. */

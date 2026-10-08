@@ -2,8 +2,9 @@
 /**
  ******************************************************************************
  * @file           : main.c
- * @brief          :
- * heartbeats
+ * @brief          : Main program body for RIVOT ECU V3 Firmware.
+ *                   Handles system initialization, peripheral configuration,
+ *                   and RTOS task spawning.
  ******************************************************************************
  */
 /* USER CODE END Header */
@@ -43,23 +44,28 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-ADC_HandleTypeDef hadc1;
-DAC_HandleTypeDef hdac;
-
 CAN_HandleTypeDef hcan1;
 CAN_HandleTypeDef hcan2;
 
+DAC_HandleTypeDef hdac;
+
 IWDG_HandleTypeDef hiwdg;
 
+UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
 DMA_HandleTypeDef hdma_usart3_rx;
 
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
-    .name = "defaultTask",
-    .stack_size = 128 * 4,
-    .priority = (osPriority_t)osPriorityNormal,
+  .name = "defaultTask",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for State_Mutex01 */
+osMutexId_t State_Mutex01Handle;
+const osMutexAttr_t State_Mutex01_attributes = {
+  .name = "State_Mutex01"
 };
 /* USER CODE BEGIN PV */
 /* Manually declared USART2 handle since CubeMX skips it */
@@ -88,10 +94,10 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_CAN2_Init(void);
-static void MX_ADC1_Init(void);
-static void MX_DAC_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_IWDG_Init(void);
+static void MX_DAC_Init(void);
+static void MX_USART2_UART_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -206,18 +212,21 @@ static void Run_Hardware_Diagnostics(void) {
 
   /* =========================================================================
    * CHECK 4: BRAKE SWITCH INPUT (PA0) & REGEN DAC (PA4)
-   * PA0 is the digital Push-to-Off brake switch (PULLUP, idle=LOW, pulled=HIGH).
-   * PA4 is the DAC1 Channel 1 output driving the motor controller regen signal.
+   * PA0 is the digital Push-to-Off brake switch (PULLUP, idle=LOW,
+   * pulled=HIGH). PA4 is the DAC1 Channel 1 output driving the motor controller
+   * regen signal.
    * =========================================================================
    */
   GPIO_PinState brake_sw = HAL_GPIO_ReadPin(BRAKE_INP_GPIO_Port, BRAKE_INP_Pin);
   printf("[DIAG] Brake Sw   (PA0)  : %s%s\r\n",
          (brake_sw == GPIO_PIN_SET) ? "PULLED (HIGH)" : "RELEASED (LOW)",
-         (brake_sw == GPIO_PIN_SET) ? " <-- WARN: brake lever pulled at boot!" : "");
+         (brake_sw == GPIO_PIN_SET) ? " <-- WARN: brake lever pulled at boot!"
+                                    : "");
   if (brake_sw == GPIO_PIN_SET)
     warn_count++;
 
-  printf("[DIAG] Regen DAC  (PA4)  : OK   - Initialized at 0.8V (Brake Released setpoint)\r\n");
+  printf("[DIAG] Regen DAC  (PA4)  : OK   - Initialized at 0.8V (Brake "
+         "Released setpoint)\r\n");
 
   /* =========================================================================
    * CHECK 5: SWITCH & INPUT PINS (all are plain GPIO INPUT — valid to read)
@@ -357,10 +366,11 @@ static void Run_Hardware_Diagnostics(void) {
 /* USER CODE END 0 */
 
 /**
- * @brief  The application entry point.
- * @retval int
- */
-int main(void) {
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
 
   /* USER CODE BEGIN 1 */
 
@@ -368,8 +378,7 @@ int main(void) {
 
   /* MCU Configuration--------------------------------------------------------*/
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick.
-   */
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
 
   /* USER CODE BEGIN Init */
@@ -388,13 +397,18 @@ int main(void) {
   MX_DMA_Init();
   MX_USART3_UART_Init();
   MX_CAN2_Init();
-  MX_ADC1_Init();
-  MX_DAC_Init();
   MX_CAN1_Init();
   MX_IWDG_Init();
+  MX_DAC_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   /* Initialize USART2 for full duplex (PA2 TX, PA3 RX) */
   Custom_USART2_UART_Init();
+
+  /* Start DAC Channel 1 */
+  HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
+  /* Set initial voltage: 0.8V (Brake Released setpoint) */
+  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, BRAKE_REGEN_DAC_VAL_RELEASED);
 
   printf("\r\n================================\r\n");
   printf("  ECU BOOT SEQUENCE INITIATED   \r\n");
@@ -490,6 +504,9 @@ int main(void) {
 
   /* Init scheduler */
   osKernelInitialize();
+  /* Create the mutex(es) */
+  /* creation of State_Mutex01 */
+  State_Mutex01Handle = osMutexNew(&State_Mutex01_attributes);
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
@@ -509,8 +526,7 @@ int main(void) {
 
   /* Create the thread(s) */
   /* creation of defaultTask */
-  defaultTaskHandle =
-      osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -537,23 +553,23 @@ int main(void) {
 }
 
 /**
- * @brief System Clock Configuration
- * @retval None
- */
-void SystemClock_Config(void) {
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Configure the main internal regulator output voltage
-   */
+  */
   __HAL_RCC_PWR_CLK_ENABLE();
   __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
 
   /** Initializes the RCC Oscillators according to the specified parameters
-   * in the RCC_OscInitTypeDef structure.
-   */
-  RCC_OscInitStruct.OscillatorType =
-      RCC_OSCILLATORTYPE_LSI | RCC_OSCILLATORTYPE_HSE;
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI|RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
@@ -563,86 +579,33 @@ void SystemClock_Config(void) {
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
   RCC_OscInitStruct.PLL.PLLQ = 2;
   RCC_OscInitStruct.PLL.PLLR = 2;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
     Error_Handler();
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-   */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
-                                RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) {
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  {
     Error_Handler();
   }
 }
 
 /**
- * @brief ADC1 Initialization Function
- * @param None
- * @retval None
- */
-static void MX_ADC1_Init(void) {
-
-  /* USER CODE BEGIN ADC1_Init 0 */
-
-  /* USER CODE END ADC1_Init 0 */
-
-  ADC_ChannelConfTypeDef sConfig = {0};
-
-  /* USER CODE BEGIN ADC1_Init 1 */
-
-  /* USER CODE END ADC1_Init 1 */
-
-  /** Configure the global features of the ADC (Clock, Resolution, Data
-   * Alignment and number of conversion)
-   */
-  hadc1.Instance = ADC1;
-  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
-  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc1.Init.ScanConvMode = DISABLE;
-  hadc1.Init.ContinuousConvMode = DISABLE;
-  hadc1.Init.DiscontinuousConvMode = DISABLE;
-  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc1.Init.NbrOfConversion = 1;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
-  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK) {
-    Error_Handler();
-  }
-
-  /** Configure for the selected ADC regular channel its corresponding rank in
-   * the sequencer and its sample time.
-   */
-  sConfig.Channel = ADC_CHANNEL_4;
-  sConfig.Rank = 1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN ADC1_Init 2 */
-  /* INCREASED SAMPLING TIME: The brake signal passes through diodes (D1, D2).
-   * This creates a high-impedance source. 3 cycles is too short to charge
-   * the ADC capacitor and will result in 0V readings. 480 cycles fixes this. */
-  sConfig.SamplingTime = ADC_SAMPLETIME_480CYCLES;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
-    Error_Handler();
-  }
-  /* USER CODE END ADC1_Init 2 */
-}
-
-/**
- * @brief CAN1 Initialization Function
- * @param None
- * @retval None
- */
-static void MX_CAN1_Init(void) {
+  * @brief CAN1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_CAN1_Init(void)
+{
 
   /* USER CODE BEGIN CAN1_Init 0 */
   /* USER CODE END CAN1_Init 0 */
@@ -661,7 +624,8 @@ static void MX_CAN1_Init(void) {
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
   hcan1.Init.TransmitFifoPriority = DISABLE;
-  if (HAL_CAN_Init(&hcan1) != HAL_OK) {
+  if (HAL_CAN_Init(&hcan1) != HAL_OK)
+  {
     Error_Handler();
   }
   /* USER CODE BEGIN CAN1_Init 2 */
@@ -682,14 +646,16 @@ static void MX_CAN1_Init(void) {
   HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(CAN1_RX0_IRQn);
   /* USER CODE END CAN1_Init 2 */
+
 }
 
 /**
- * @brief CAN2 Initialization Function
- * @param None
- * @retval None
- */
-static void MX_CAN2_Init(void) {
+  * @brief CAN2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_CAN2_Init(void)
+{
 
   /* USER CODE BEGIN CAN2_Init 0 */
   /* USER CODE END CAN2_Init 0 */
@@ -708,7 +674,8 @@ static void MX_CAN2_Init(void) {
   hcan2.Init.AutoRetransmission = ENABLE;
   hcan2.Init.ReceiveFifoLocked = DISABLE;
   hcan2.Init.TransmitFifoPriority = DISABLE;
-  if (HAL_CAN_Init(&hcan2) != HAL_OK) {
+  if (HAL_CAN_Init(&hcan2) != HAL_OK)
+  {
     Error_Handler();
   }
   /* USER CODE BEGIN CAN2_Init 2 */
@@ -717,14 +684,56 @@ static void MX_CAN2_Init(void) {
    * ACK. If you disconnect the CAN bus for testing, set AutoRetransmission =
    * DISABLE in the HAL_CAN_Init block above to avoid TX Mailbox Full errors. */
   /* USER CODE END CAN2_Init 2 */
+
 }
 
 /**
- * @brief IWDG Initialization Function
- * @param None
- * @retval None
- */
-static void MX_IWDG_Init(void) {
+  * @brief DAC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_DAC_Init(void)
+{
+
+  /* USER CODE BEGIN DAC_Init 0 */
+
+  /* USER CODE END DAC_Init 0 */
+
+  DAC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN DAC_Init 1 */
+
+  /* USER CODE END DAC_Init 1 */
+
+  /** DAC Initialization
+  */
+  hdac.Instance = DAC;
+  if (HAL_DAC_Init(&hdac) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** DAC channel OUT1 config
+  */
+  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
+  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
+  if (HAL_DAC_ConfigChannel(&hdac, &sConfig, DAC_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN DAC_Init 2 */
+
+  /* USER CODE END DAC_Init 2 */
+
+}
+
+/**
+  * @brief IWDG Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_IWDG_Init(void)
+{
 
   /* USER CODE BEGIN IWDG_Init 0 */
 
@@ -736,20 +745,56 @@ static void MX_IWDG_Init(void) {
   hiwdg.Instance = IWDG;
   hiwdg.Init.Prescaler = IWDG_PRESCALER_32;
   hiwdg.Init.Reload = 3000;
-  if (HAL_IWDG_Init(&hiwdg) != HAL_OK) {
+  if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
+  {
     Error_Handler();
   }
   /* USER CODE BEGIN IWDG_Init 2 */
 
   /* USER CODE END IWDG_Init 2 */
+
 }
 
 /**
- * @brief USART3 Initialization Function
- * @param None
- * @retval None
- */
-static void MX_USART3_UART_Init(void) {
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * @brief USART3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART3_UART_Init(void)
+{
 
   /* USER CODE BEGIN USART3_Init 0 */
   /* USER CODE END USART3_Init 0 */
@@ -764,19 +809,22 @@ static void MX_USART3_UART_Init(void) {
   huart3.Init.Mode = UART_MODE_TX_RX;
   huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart3) != HAL_OK) {
+  if (HAL_UART_Init(&huart3) != HAL_OK)
+  {
     Error_Handler();
   }
   /* USER CODE BEGIN USART3_Init 2 */
   HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(USART3_IRQn);
   /* USER CODE END USART3_Init 2 */
+
 }
 
 /**
- * Enable DMA controller clock
- */
-static void MX_DMA_Init(void) {
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
 
   /* DMA controller clock enable */
   __HAL_RCC_DMA1_CLK_ENABLE();
@@ -785,14 +833,16 @@ static void MX_DMA_Init(void) {
   /* DMA1_Stream1_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream1_IRQn);
+
 }
 
 /**
- * @brief GPIO Initialization Function
- * @param None
- * @retval None
- */
-static void MX_GPIO_Init(void) {
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
@@ -805,10 +855,7 @@ static void MX_GPIO_Init(void) {
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC,
-                    HANDLE_LOCK_Pin | SEAT_LOCK_Pin | LEFT_IND_LAMP_Pin |
-                        RIGHT_IND_LAMP_Pin,
-                    GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, HANDLE_LOCK_Pin|SEAT_LOCK_Pin|LEFT_IND_LAMP_Pin|RIGHT_IND_LAMP_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(TAIL_LAMP_GPIO_Port, TAIL_LAMP_Pin, GPIO_PIN_RESET);
@@ -817,18 +864,16 @@ static void MX_GPIO_Init(void) {
   HAL_GPIO_WritePin(VCU_PWR_GPIO_Port, VCU_PWR_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, AUX_12V_EN_Pin | HV_CONTACTOR_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, AUX_12V_EN_Pin|HV_CONTACTOR_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : LEFT_IND_SW_Pin SEAT_BTN_Pin HAZARD_SW_Pin */
-  GPIO_InitStruct.Pin = LEFT_IND_SW_Pin | SEAT_BTN_Pin | HAZARD_SW_Pin;
+  GPIO_InitStruct.Pin = LEFT_IND_SW_Pin|SEAT_BTN_Pin|HAZARD_SW_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : HANDLE_LOCK_Pin SEAT_LOCK_Pin LEFT_IND_LAMP_Pin
-   * RIGHT_IND_LAMP_Pin */
-  GPIO_InitStruct.Pin =
-      HANDLE_LOCK_Pin | SEAT_LOCK_Pin | LEFT_IND_LAMP_Pin | RIGHT_IND_LAMP_Pin;
+  /*Configure GPIO pins : HANDLE_LOCK_Pin SEAT_LOCK_Pin LEFT_IND_LAMP_Pin RIGHT_IND_LAMP_Pin */
+  GPIO_InitStruct.Pin = HANDLE_LOCK_Pin|SEAT_LOCK_Pin|LEFT_IND_LAMP_Pin|RIGHT_IND_LAMP_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -848,14 +893,13 @@ static void MX_GPIO_Init(void) {
   HAL_GPIO_Init(TAIL_LAMP_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : RIGHT_IND_SW_Pin OFF_INDICATOR_INP_Pin CONTACTOR_FEEDBACK_Pin CP_LINE_DETECT_Pin */
-  GPIO_InitStruct.Pin = RIGHT_IND_SW_Pin | OFF_INDICATOR_INP_Pin |
-                        CONTACTOR_FEEDBACK_Pin | CP_LINE_DETECT_Pin;
+  GPIO_InitStruct.Pin = RIGHT_IND_SW_Pin|OFF_INDICATOR_INP_Pin|CONTACTOR_FEEDBACK_Pin|CP_LINE_DETECT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : VCU_PWR_Pin AUX_12V_EN_Pin HV_CONTACTOR_Pin */
-  GPIO_InitStruct.Pin = VCU_PWR_Pin | AUX_12V_EN_Pin | HV_CONTACTOR_Pin;
+  GPIO_InitStruct.Pin = VCU_PWR_Pin|AUX_12V_EN_Pin|HV_CONTACTOR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -907,34 +951,7 @@ void Custom_USART2_UART_Init(void) {
   }
 }
 
-/**
- * @brief DAC Initialization Function (PA4 = DAC1 Channel 1)
- * Drives regenerative braking control voltage to motor controller.
- */
-static void MX_DAC_Init(void) {
-  DAC_ChannelConfTypeDef sConfig = {0};
 
-  /* Enable DAC clock */
-  __HAL_RCC_DAC_CLK_ENABLE();
-
-  hdac.Instance = DAC;
-  if (HAL_DAC_Init(&hdac) != HAL_OK) {
-    Error_Handler();
-  }
-
-  /* Configure DAC channel 1 (PA4) */
-  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
-  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
-  if (HAL_DAC_ConfigChannel(&hdac, &sConfig, DAC_CHANNEL_1) != HAL_OK) {
-    Error_Handler();
-  }
-
-  /* Start DAC Channel 1 */
-  HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
-
-  /* Set initial voltage: 0.8V (Brake Released setpoint) */
-  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, BRAKE_REGEN_DAC_VAL_RELEASED);
-}
 
 /* Route printf output to UART2 (ESP32 debug link, TX only to PA2). */
 int _write(int file, char *ptr, int len) {
@@ -979,7 +996,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {}
  * @retval None
  */
 /* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void *argument) {
+void StartDefaultTask(void *argument)
+{
   /* USER CODE BEGIN 5 */
   /* Infinite loop */
   for (;;) {
@@ -989,10 +1007,11 @@ void StartDefaultTask(void *argument) {
 }
 
 /**
- * @brief  This function is executed in case of error occurrence.
- * @retval None
- */
-void Error_Handler(void) {
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
   /* USER CODE BEGIN Error_Handler_Debug */
   printf("\r\n[CRITICAL ERROR] Error_Handler() invoked! System halted.\r\n");
   /* User can add his own implementation to report the HAL error return state */
@@ -1003,13 +1022,14 @@ void Error_Handler(void) {
 }
 #ifdef USE_FULL_ASSERT
 /**
- * @brief  Reports the name of the source file and the source line number
- *         where the assert_param error has occurred.
- * @param  file: pointer to the source file name
- * @param  line: assert_param error line source number
- * @retval None
- */
-void assert_failed(uint8_t *file, uint32_t line) {
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
   /* USER CODE BEGIN 6 */
   /* User can add his own implementation to report the file name and line
      number, ex: printf("Wrong parameters value: file %s on line %d\r\n", file,
