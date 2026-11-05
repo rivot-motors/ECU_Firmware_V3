@@ -1,4 +1,4 @@
-/* USER CODE BEGIN Header */
+﻿/* USER CODE BEGIN Header */
 /**
  ******************************************************************************
  * @file    stm32f4xx_it.c
@@ -25,6 +25,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ecu_types.h"
+#include "ecu_can.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -65,6 +66,7 @@ extern CAN_HandleTypeDef hcan1;
 extern CAN_HandleTypeDef hcan2;
 extern DMA_HandleTypeDef hdma_usart3_rx;
 extern UART_HandleTypeDef huart3;
+extern UART_HandleTypeDef huart2;
 /* USER CODE BEGIN EV */
 extern osMessageQueueId_t uartRxQueue;
 
@@ -103,7 +105,17 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-  printf("\r\n[CRASH] Hardware Fault Detected!\r\n");
+  /* Direct USART2 register poll — safe inside a fault handler where the
+   * FreeRTOS scheduler, HAL tick, and mutex subsystem may be dead.
+   * printf() calls HAL_UART_Transmit which calls HAL_GetTick() which reads
+   * uwTick — if SysTick is faulted this hangs forever inside the fault. */
+  {
+    const char *msg = "\r\n[CRASH] HardFault!\r\n";
+    for (const char *p = msg; *p; p++) {
+      while (!(USART2->SR & USART_SR_TXE));
+      USART2->DR = (uint32_t)(*p);
+    }
+  }
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -283,4 +295,22 @@ void CAN2_RX0_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+/**
+  * @brief This function handles USART2 global interrupt for Serial CLI input.
+  */
+void USART2_IRQHandler(void)
+{
+  /* STM32F4 RM0390 §30.6.1: Read SR then DR atomically to clear RXNE, NE,
+   * FE, PE, ORE flags in a single sequence.  We MUST NOT call
+   * HAL_UART_IRQHandler() here — USART2 uses only blocking HAL_UART_Transmit
+   * (no IT-mode Rx), so HAL_UART_IRQHandler would abort huart2.gState
+   * mid-transmission on any EMI-triggered error flag, producing garbage on
+   * the debug serial port the moment the 12V switched rail powers on. */
+  uint32_t sr = huart2.Instance->SR;   /* latch status flags            */
+  uint32_t dr = huart2.Instance->DR;   /* reading DR clears all flags   */
+  if (sr & USART_SR_RXNE) {
+    cli_rx_char = (uint8_t)(dr & 0xFF);
+  }
+  /* All error flags (ORE/NE/FE/PE) are already cleared by the DR read above */
+}
 /* USER CODE END 1 */

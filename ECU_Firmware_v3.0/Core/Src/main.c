@@ -1,4 +1,4 @@
-/* USER CODE BEGIN Header */
+﻿/* USER CODE BEGIN Header */
 /**
  ******************************************************************************
  * @file           : main.c
@@ -18,6 +18,7 @@
 #include "ecu_actuators.h"
 #include "ecu_can.h"
 #include "ecu_tasks.h"
+#include "ecu_telemetry.h"
 #include "ecu_types.h"
 #include "ecu_uart.h"
 #include "task.h"
@@ -30,6 +31,7 @@
 /* USER CODE BEGIN PTD */
 
 /* USER CODE END PTD */
+
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
@@ -58,18 +60,15 @@ DMA_HandleTypeDef hdma_usart3_rx;
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
-  .name = "defaultTask",
-  .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+    .name = "defaultTask",
+    .stack_size = 256 * 4,
+    .priority = (osPriority_t)osPriorityNormal,
 };
 /* Definitions for State_Mutex01 */
 osMutexId_t State_Mutex01Handle;
-const osMutexAttr_t State_Mutex01_attributes = {
-  .name = "State_Mutex01"
-};
+const osMutexAttr_t State_Mutex01_attributes = {.name = "State_Mutex01"};
 /* USER CODE BEGIN PV */
-/* Manually declared USART2 handle since CubeMX skips it */
-UART_HandleTypeDef huart2;
+/* NOTE: huart2 is declared above by CubeMX (line ~55). Do NOT redeclare here. */
 
 /* DMA reception buffer (ping-pong) */
 uint8_t rx_buf[PING_PONG_COUNT][RX_SIZE];
@@ -105,6 +104,7 @@ void StartDefaultTask(void *argument);
 void Custom_USART2_UART_Init(void);
 void kick_tx(void);
 void MX_FREERTOS_Init(void);
+extern void printf_mutex_init(void);  /* syscalls.c — init printf mutex for multi-task safety */
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -121,7 +121,7 @@ void kick_tx(void) {
  * @brief  Boot-time hardware self-test. Checks all PCB peripherals and pins
  *         before FreeRTOS starts. Reports faults over UART so you can
  *         immediately identify wiring, soldering, or component issues.
- *         This function NEVER blocks — it only logs and returns.
+ *         This function NEVER blocks â€” it only logs and returns.
  */
 static void Run_Hardware_Diagnostics(void) {
   uint8_t warn_count = 0;
@@ -170,8 +170,8 @@ static void Run_Hardware_Diagnostics(void) {
    * CHECK 2: CAN BUS HEALTH
    * CAN pins (PB12/PB13 for CAN2, PA11/PA12 for CAN1) are ALTERNATE FUNCTION.
    * HAL_GPIO_ReadPin() does NOT work on AF pins. We check CAN->MSR register.
-   * CAN_MSR_INAK=0 means peripheral is in Normal (active) mode — that's good.
-   * CAN_MSR_INAK=1 means it is still in Init mode — peripheral failed to start.
+   * CAN_MSR_INAK=0 means peripheral is in Normal (active) mode â€” that's good.
+   * CAN_MSR_INAK=1 means it is still in Init mode â€” peripheral failed to start.
    * =========================================================================
    */
   if (!(CAN2->MSR & CAN_MSR_INAK)) {
@@ -198,7 +198,7 @@ static void Run_Hardware_Diagnostics(void) {
 
   /* =========================================================================
    * CHECK 3: USART3 (VCU LINK) PERIPHERAL HEALTH
-   * PC5/PB10 are ALTERNATE FUNCTION pins — cannot use HAL_GPIO_ReadPin().
+   * PC5/PB10 are ALTERNATE FUNCTION pins â€” cannot use HAL_GPIO_ReadPin().
    * Check USART3->SR: TXE bit should be SET when peripheral is ready and idle.
    * =========================================================================
    */
@@ -219,23 +219,23 @@ static void Run_Hardware_Diagnostics(void) {
    */
   GPIO_PinState brake_sw = HAL_GPIO_ReadPin(BRAKE_INP_GPIO_Port, BRAKE_INP_Pin);
   printf("[DIAG] Brake Sw   (PA0)  : %s%s\r\n",
-         (brake_sw == GPIO_PIN_SET) ? "PULLED (HIGH)" : "RELEASED (LOW)",
-         (brake_sw == GPIO_PIN_SET) ? " <-- WARN: brake lever pulled at boot!"
-                                    : "");
-  if (brake_sw == GPIO_PIN_SET)
+         (brake_sw == GPIO_PIN_RESET) ? "PULLED (LOW)" : "RELEASED (HIGH)",
+         (brake_sw == GPIO_PIN_RESET) ? " <-- WARN: brake lever pulled at boot!"
+                                      : "");
+  if (brake_sw == GPIO_PIN_RESET)
     warn_count++;
 
   printf("[DIAG] Regen DAC  (PA4)  : OK   - Initialized at 0.8V (Brake "
          "Released setpoint)\r\n");
 
   /* =========================================================================
-   * CHECK 5: SWITCH & INPUT PINS (all are plain GPIO INPUT — valid to read)
+   * CHECK 5: SWITCH & INPUT PINS (all are plain GPIO INPUT â€” valid to read)
    * These are all configured PULLUP, so idle state = HIGH = GPIO_PIN_SET.
    * If any read LOW at boot, the switch is physically pressed/stuck/shorted.
    * HIGH_BEAM (PC8) is PULLDOWN, so idle = LOW = GPIO_PIN_RESET.
    * =========================================================================
    */
-  /* Left Indicator Switch (PC0) — PULLUP, active LOW */
+  /* Left Indicator Switch (PC0) â€” PULLUP, active LOW */
   GPIO_PinState sw;
   sw = HAL_GPIO_ReadPin(LEFT_INDICATOR_INP_PORT, LEFT_INDICATOR_INP_PIN);
   printf("[DIAG] Left  Sw   (PC0)  : %s%s\r\n",
@@ -244,7 +244,7 @@ static void Run_Hardware_Diagnostics(void) {
   if (sw == GPIO_PIN_RESET)
     warn_count++;
 
-  /* Seat Button (PC1) — PULLUP, active LOW */
+  /* Seat Button (PC1) â€” PULLUP, active LOW */
   sw = HAL_GPIO_ReadPin(BUTTON_LOCK_PORT, BUTTON_LOCK_PIN);
   printf("[DIAG] Seat  Btn  (PC1)  : %s%s\r\n",
          (sw == GPIO_PIN_RESET) ? "ON " : "OFF",
@@ -252,7 +252,7 @@ static void Run_Hardware_Diagnostics(void) {
   if (sw == GPIO_PIN_RESET)
     warn_count++;
 
-  /* Hazard Switch (PC6) — PULLUP, active LOW */
+  /* Hazard Switch (PC6) â€” PULLUP, active LOW */
   sw = HAL_GPIO_ReadPin(HAZARD_INP_PORT, HAZARD_INP_PIN);
   printf("[DIAG] Hazard Sw  (PC6)  : %s%s\r\n",
          (sw == GPIO_PIN_RESET) ? "ON " : "OFF",
@@ -260,7 +260,7 @@ static void Run_Hardware_Diagnostics(void) {
   if (sw == GPIO_PIN_RESET)
     warn_count++;
 
-  /* Right Indicator Switch (PB1) — PULLUP, active LOW */
+  /* Right Indicator Switch (PB1) â€” PULLUP, active LOW */
   sw = HAL_GPIO_ReadPin(RIGHT_INDICATOR_INP_PORT, RIGHT_INDICATOR_INP_PIN);
   printf("[DIAG] Right Sw   (PB1)  : %s%s\r\n",
          (sw == GPIO_PIN_RESET) ? "ON " : "OFF",
@@ -268,7 +268,7 @@ static void Run_Hardware_Diagnostics(void) {
   if (sw == GPIO_PIN_RESET)
     warn_count++;
 
-  /* Indicator Off Switch (PB2) — PULLUP, active LOW */
+  /* Indicator Off Switch (PB2) â€” PULLUP, active LOW */
   sw = HAL_GPIO_ReadPin(OFF_INDICATOR_INP_PORT, OFF_INDICATOR_INP_PIN);
   printf("[DIAG] Ind Off    (PB2)  : %s%s\r\n",
          (sw == GPIO_PIN_RESET) ? "ON " : "OFF",
@@ -278,18 +278,18 @@ static void Run_Hardware_Diagnostics(void) {
   if (sw == GPIO_PIN_RESET)
     warn_count++;
 
-  /* High Beam / Ignition Sense (PC8) — PULLDOWN, active HIGH */
+  /* High Beam / Ignition Sense (PC8) â€” PULLDOWN, active HIGH */
   sw = HAL_GPIO_ReadPin(HIGH_BEAM_PORT, HIGH_BEAM_PIN);
   printf("[DIAG] HighBeam   (PC8)  : %s\r\n",
          (sw == GPIO_PIN_SET) ? "ON" : "OFF");
 
   /* =========================================================================
-   * CHECK 5b: CONTACTOR FEEDBACK (PB3 — PULLUP, active LOW)
+   * CHECK 5b: CONTACTOR FEEDBACK (PB3 â€” PULLUP, active LOW)
    * PB3 is the Auxiliary Contact of the HV Contactor relay.
    * At boot, the MOSFET is OFF, so the contactor MUST be open.
    * Expected state = HIGH (3.3V via pull-up = contactor open = safe).
    * If PB3 reads LOW at boot, the contactor contacts are WELDED SHUT!
-   * This is a critical hardware fault — HV battery is permanently connected.
+   * This is a critical hardware fault â€” HV battery is permanently connected.
    * =========================================================================
    */
   GPIO_PinState contactor_fb =
@@ -304,7 +304,7 @@ static void Run_Hardware_Diagnostics(void) {
   }
 
   /* =========================================================================
-   * CHECK 5c: CP LINE CHARGER GUN DETECT (PB7 — PULLUP, active LOW)
+   * CHECK 5c: CP LINE CHARGER GUN DETECT (PB7 â€” PULLUP, active LOW)
    * Gun Connected: LOW (CP and AUX2 shorted)
    * Gun Disconnected: HIGH
    * =========================================================================
@@ -366,11 +366,10 @@ static void Run_Hardware_Diagnostics(void) {
 /* USER CODE END 0 */
 
 /**
-  * @brief  The application entry point.
-  * @retval int
-  */
-int main(void)
-{
+ * @brief  The application entry point.
+ * @retval int
+ */
+int main(void) {
 
   /* USER CODE BEGIN 1 */
 
@@ -378,7 +377,8 @@ int main(void)
 
   /* MCU Configuration--------------------------------------------------------*/
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick.
+   */
   HAL_Init();
 
   /* USER CODE BEGIN Init */
@@ -408,7 +408,8 @@ int main(void)
   /* Start DAC Channel 1 */
   HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
   /* Set initial voltage: 0.8V (Brake Released setpoint) */
-  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, BRAKE_REGEN_DAC_VAL_RELEASED);
+  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R,
+                   BRAKE_REGEN_DAC_VAL_RELEASED);
 
   printf("\r\n================================\r\n");
   printf("  ECU BOOT SEQUENCE INITIATED   \r\n");
@@ -440,7 +441,7 @@ int main(void)
   if (HAL_CAN_ConfigFilter(&hcan2, &sFilterConfig) != HAL_OK)
     Error_Handler();
 
-  /* CAN1 Filter — Bank 0, accept ALL messages from Charger (CHAdeMO) */
+  /* CAN1 Filter â€” Bank 0, accept ALL messages from Charger (CHAdeMO) */
   CAN_FilterTypeDef sCan1FilterConfig = {0};
   sCan1FilterConfig.FilterBank = 0;
   sCan1FilterConfig.FilterMode = CAN_FILTERMODE_IDMASK;
@@ -461,7 +462,7 @@ int main(void)
   if (HAL_CAN_Start(&hcan2) != HAL_OK)
     Error_Handler();
 
-  /* Arm CAN1 RX interrupt unconditionally — the EXTI callback will stop/start
+  /* Arm CAN1 RX interrupt unconditionally â€” the EXTI callback will stop/start
    * CAN1, but the notification must be armed from the beginning so it works
    * correctly when CAN1 is woken up at runtime */
   if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) !=
@@ -479,7 +480,7 @@ int main(void)
    * mechanical switch bouncing. CAN1 is started by default here via CubeMX,
    * but the RTOS task will shut it down within 100ms if no gun is present. */
 
-  /* Run full hardware PCB self-test — CAN is now started so the diagnostic
+  /* Run full hardware PCB self-test â€” CAN is now started so the diagnostic
    * will correctly report NORMAL mode instead of a false Init Mode FAIL */
   Run_Hardware_Diagnostics();
 
@@ -500,6 +501,9 @@ int main(void)
    * time. This ensures the scheduler starts within a fresh 3-second window.
    * After this, TelemetryHeartbeatTask takes over petting every 1000ms. */
   HAL_IWDG_Refresh(&hiwdg);
+
+  /* Initialize rideOS & TrakMate Telemetry Pipeline */
+  ECU_Telemetry_Init();
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -526,11 +530,17 @@ int main(void)
 
   /* Create the thread(s) */
   /* creation of defaultTask */
-  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+  defaultTaskHandle =
+      osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
   MX_FREERTOS_Init();
+  /* Initialize printf mutex AFTER RTOS is initialized so xSemaphoreCreateMutexStatic
+   * can run. Without this call _printf_mutex stays NULL and _write() in syscalls.c
+   * skips all mutex protection, allowing concurrent HAL_UART_Transmit calls from
+   * multiple tasks the moment the 12V switched rail powers on. */
+  printf_mutex_init();
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -553,23 +563,23 @@ int main(void)
 }
 
 /**
-  * @brief System Clock Configuration
-  * @retval None
-  */
-void SystemClock_Config(void)
-{
+ * @brief System Clock Configuration
+ * @retval None
+ */
+void SystemClock_Config(void) {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Configure the main internal regulator output voltage
-  */
+   */
   __HAL_RCC_PWR_CLK_ENABLE();
   __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
 
   /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI|RCC_OSCILLATORTYPE_HSE;
+   * in the RCC_OscInitTypeDef structure.
+   */
+  RCC_OscInitStruct.OscillatorType =
+      RCC_OSCILLATORTYPE_LSI | RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
@@ -579,33 +589,30 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
   RCC_OscInitStruct.PLL.PLLQ = 2;
   RCC_OscInitStruct.PLL.PLLR = 2;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
     Error_Handler();
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+   */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                                RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
-  {
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) {
     Error_Handler();
   }
 }
 
 /**
-  * @brief CAN1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_CAN1_Init(void)
-{
+ * @brief CAN1 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_CAN1_Init(void) {
 
   /* USER CODE BEGIN CAN1_Init 0 */
   /* USER CODE END CAN1_Init 0 */
@@ -624,8 +631,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
   hcan1.Init.TransmitFifoPriority = DISABLE;
-  if (HAL_CAN_Init(&hcan1) != HAL_OK)
-  {
+  if (HAL_CAN_Init(&hcan1) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN CAN1_Init 2 */
@@ -646,16 +652,14 @@ static void MX_CAN1_Init(void)
   HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(CAN1_RX0_IRQn);
   /* USER CODE END CAN1_Init 2 */
-
 }
 
 /**
-  * @brief CAN2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_CAN2_Init(void)
-{
+ * @brief CAN2 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_CAN2_Init(void) {
 
   /* USER CODE BEGIN CAN2_Init 0 */
   /* USER CODE END CAN2_Init 0 */
@@ -671,11 +675,10 @@ static void MX_CAN2_Init(void)
   hcan2.Init.TimeTriggeredMode = DISABLE;
   hcan2.Init.AutoBusOff = DISABLE;
   hcan2.Init.AutoWakeUp = DISABLE;
-  hcan2.Init.AutoRetransmission = ENABLE;
+  hcan2.Init.AutoRetransmission = DISABLE;
   hcan2.Init.ReceiveFifoLocked = DISABLE;
   hcan2.Init.TransmitFifoPriority = DISABLE;
-  if (HAL_CAN_Init(&hcan2) != HAL_OK)
-  {
+  if (HAL_CAN_Init(&hcan2) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN CAN2_Init 2 */
@@ -684,16 +687,14 @@ static void MX_CAN2_Init(void)
    * ACK. If you disconnect the CAN bus for testing, set AutoRetransmission =
    * DISABLE in the HAL_CAN_Init block above to avoid TX Mailbox Full errors. */
   /* USER CODE END CAN2_Init 2 */
-
 }
 
 /**
-  * @brief DAC Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_DAC_Init(void)
-{
+ * @brief DAC Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_DAC_Init(void) {
 
   /* USER CODE BEGIN DAC_Init 0 */
 
@@ -706,34 +707,30 @@ static void MX_DAC_Init(void)
   /* USER CODE END DAC_Init 1 */
 
   /** DAC Initialization
-  */
+   */
   hdac.Instance = DAC;
-  if (HAL_DAC_Init(&hdac) != HAL_OK)
-  {
+  if (HAL_DAC_Init(&hdac) != HAL_OK) {
     Error_Handler();
   }
 
   /** DAC channel OUT1 config
-  */
+   */
   sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
   sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
-  if (HAL_DAC_ConfigChannel(&hdac, &sConfig, DAC_CHANNEL_1) != HAL_OK)
-  {
+  if (HAL_DAC_ConfigChannel(&hdac, &sConfig, DAC_CHANNEL_1) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN DAC_Init 2 */
 
   /* USER CODE END DAC_Init 2 */
-
 }
 
 /**
-  * @brief IWDG Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_IWDG_Init(void)
-{
+ * @brief IWDG Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_IWDG_Init(void) {
 
   /* USER CODE BEGIN IWDG_Init 0 */
 
@@ -745,23 +742,20 @@ static void MX_IWDG_Init(void)
   hiwdg.Instance = IWDG;
   hiwdg.Init.Prescaler = IWDG_PRESCALER_32;
   hiwdg.Init.Reload = 3000;
-  if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
-  {
+  if (HAL_IWDG_Init(&hiwdg) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN IWDG_Init 2 */
 
   /* USER CODE END IWDG_Init 2 */
-
 }
 
 /**
-  * @brief USART2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART2_UART_Init(void)
-{
+ * @brief USART2 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_USART2_UART_Init(void) {
 
   /* USER CODE BEGIN USART2_Init 0 */
 
@@ -778,23 +772,20 @@ static void MX_USART2_UART_Init(void)
   huart2.Init.Mode = UART_MODE_TX_RX;
   huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart2) != HAL_OK)
-  {
+  if (HAL_UART_Init(&huart2) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
-
 }
 
 /**
-  * @brief USART3 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART3_UART_Init(void)
-{
+ * @brief USART3 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_USART3_UART_Init(void) {
 
   /* USER CODE BEGIN USART3_Init 0 */
   /* USER CODE END USART3_Init 0 */
@@ -809,22 +800,19 @@ static void MX_USART3_UART_Init(void)
   huart3.Init.Mode = UART_MODE_TX_RX;
   huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart3) != HAL_OK)
-  {
+  if (HAL_UART_Init(&huart3) != HAL_OK) {
     Error_Handler();
   }
   /* USER CODE BEGIN USART3_Init 2 */
   HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(USART3_IRQn);
   /* USER CODE END USART3_Init 2 */
-
 }
 
 /**
-  * Enable DMA controller clock
-  */
-static void MX_DMA_Init(void)
-{
+ * Enable DMA controller clock
+ */
+static void MX_DMA_Init(void) {
 
   /* DMA controller clock enable */
   __HAL_RCC_DMA1_CLK_ENABLE();
@@ -833,16 +821,14 @@ static void MX_DMA_Init(void)
   /* DMA1_Stream1_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream1_IRQn);
-
 }
 
 /**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_GPIO_Init(void)
-{
+ * @brief GPIO Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_GPIO_Init(void) {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
@@ -855,7 +841,10 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, HANDLE_LOCK_Pin|SEAT_LOCK_Pin|LEFT_IND_LAMP_Pin|RIGHT_IND_LAMP_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC,
+                    HANDLE_LOCK_Pin | SEAT_LOCK_Pin | LEFT_IND_LAMP_Pin |
+                        RIGHT_IND_LAMP_Pin,
+                    GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(TAIL_LAMP_GPIO_Port, TAIL_LAMP_Pin, GPIO_PIN_RESET);
@@ -864,16 +853,18 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(VCU_PWR_GPIO_Port, VCU_PWR_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, AUX_12V_EN_Pin|HV_CONTACTOR_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, AUX_12V_EN_Pin | HV_CONTACTOR_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : LEFT_IND_SW_Pin SEAT_BTN_Pin HAZARD_SW_Pin */
-  GPIO_InitStruct.Pin = LEFT_IND_SW_Pin|SEAT_BTN_Pin|HAZARD_SW_Pin;
+  GPIO_InitStruct.Pin = LEFT_IND_SW_Pin | SEAT_BTN_Pin | HAZARD_SW_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : HANDLE_LOCK_Pin SEAT_LOCK_Pin LEFT_IND_LAMP_Pin RIGHT_IND_LAMP_Pin */
-  GPIO_InitStruct.Pin = HANDLE_LOCK_Pin|SEAT_LOCK_Pin|LEFT_IND_LAMP_Pin|RIGHT_IND_LAMP_Pin;
+  /*Configure GPIO pins : HANDLE_LOCK_Pin SEAT_LOCK_Pin LEFT_IND_LAMP_Pin
+   * RIGHT_IND_LAMP_Pin */
+  GPIO_InitStruct.Pin =
+      HANDLE_LOCK_Pin | SEAT_LOCK_Pin | LEFT_IND_LAMP_Pin | RIGHT_IND_LAMP_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -892,14 +883,16 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(TAIL_LAMP_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : RIGHT_IND_SW_Pin OFF_INDICATOR_INP_Pin CONTACTOR_FEEDBACK_Pin CP_LINE_DETECT_Pin */
-  GPIO_InitStruct.Pin = RIGHT_IND_SW_Pin|OFF_INDICATOR_INP_Pin|CONTACTOR_FEEDBACK_Pin|CP_LINE_DETECT_Pin;
+  /*Configure GPIO pins : RIGHT_IND_SW_Pin OFF_INDICATOR_INP_Pin
+   * CONTACTOR_FEEDBACK_Pin CP_LINE_DETECT_Pin */
+  GPIO_InitStruct.Pin = RIGHT_IND_SW_Pin | OFF_INDICATOR_INP_Pin |
+                        CONTACTOR_FEEDBACK_Pin | CP_LINE_DETECT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : VCU_PWR_Pin AUX_12V_EN_Pin HV_CONTACTOR_Pin */
-  GPIO_InitStruct.Pin = VCU_PWR_Pin|AUX_12V_EN_Pin|HV_CONTACTOR_Pin;
+  GPIO_InitStruct.Pin = VCU_PWR_Pin | AUX_12V_EN_Pin | HV_CONTACTOR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -949,16 +942,13 @@ void Custom_USART2_UART_Init(void) {
   if (HAL_UART_Init(&huart2) != HAL_OK) {
     Error_Handler();
   }
+
+  /* 4. Enable USART2 Interrupt in NVIC and arm RXNE interrupt for Serial CLI */
+  HAL_NVIC_SetPriority(USART2_IRQn, 6, 0);
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
+  __HAL_UART_ENABLE_IT(&huart2, UART_IT_RXNE);
 }
 
-
-
-/* Route printf output to UART2 (ESP32 debug link, TX only to PA2). */
-int _write(int file, char *ptr, int len) {
-  (void)file;
-  HAL_UART_Transmit(&huart2, (uint8_t *)ptr, len, HAL_MAX_DELAY);
-  return len;
-}
 
 /* Error Recovery Callback */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
@@ -996,22 +986,44 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {}
  * @retval None
  */
 /* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void *argument)
-{
+void StartDefaultTask(void *argument) {
   /* USER CODE BEGIN 5 */
+  printf("[SYS] Serial CLI Active: Press 't' or 'T' to toggle TrakMate / CAN Telemetry logs\r\n\r\n");
+
   /* Infinite loop */
   for (;;) {
-    osDelay(1);
+    if (cli_rx_char != 0) {
+      uint8_t ch = cli_rx_char;
+      cli_rx_char = 0;
+
+      if (ch == 't' || ch == 'T') {
+        trakmate_logs_enabled = !trakmate_logs_enabled;
+        if (trakmate_logs_enabled) {
+          printf("\r\n=======================================================\r\n");
+          printf(" >>> [CLI] TrakMate & CAN Telemetry Logging: ENABLED <<<\r\n");
+          printf("=======================================================\r\n\r\n");
+        } else {
+          printf("\r\n=======================================================\r\n");
+          printf(" >>> [CLI] TrakMate & CAN Telemetry Logging: MUTED   <<<\r\n");
+          printf("=======================================================\r\n\r\n");
+        }
+      } else if (ch == 'h' || ch == 'H' || ch == '?') {
+        printf("\r\n--- ECU SERIAL CLI HELP ---\r\n");
+        printf(" 't' / 'T' : Toggle TrakMate & Telemetry CAN logs (Current: %s)\r\n",
+               trakmate_logs_enabled ? "ENABLED" : "MUTED");
+        printf("---------------------------\r\n\r\n");
+      }
+    }
+    osDelay(50);
   }
   /* USER CODE END 5 */
 }
 
 /**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
-void Error_Handler(void)
-{
+ * @brief  This function is executed in case of error occurrence.
+ * @retval None
+ */
+void Error_Handler(void) {
   /* USER CODE BEGIN Error_Handler_Debug */
   printf("\r\n[CRITICAL ERROR] Error_Handler() invoked! System halted.\r\n");
   /* User can add his own implementation to report the HAL error return state */
@@ -1022,14 +1034,13 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
-void assert_failed(uint8_t *file, uint32_t line)
-{
+ * @brief  Reports the name of the source file and the source line number
+ *         where the assert_param error has occurred.
+ * @param  file: pointer to the source file name
+ * @param  line: assert_param error line source number
+ * @retval None
+ */
+void assert_failed(uint8_t *file, uint32_t line) {
   /* USER CODE BEGIN 6 */
   /* User can add his own implementation to report the file name and line
      number, ex: printf("Wrong parameters value: file %s on line %d\r\n", file,

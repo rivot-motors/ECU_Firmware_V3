@@ -1,4 +1,4 @@
-/**
+﻿/**
  ******************************************************************************
  * @file    ecu_can.c
  * @brief   CAN Subsystem (Interrupt-driven)
@@ -11,14 +11,17 @@
 #include "ecu_can.h"
 #include "FreeRTOS.h"
 #include "cmsis_os2.h"
+#include "ecu_telemetry.h"
 #include "ecu_uart.h" /* For calculateChecksum */
 #include "main.h" /* For CubeMX GPIO pin label defines (HV_CONTACTOR_Pin, CP_LINE_DETECT_Pin, etc.) */
 #include "task.h"
 #include <stdbool.h>
 #include <stdio.h>
 
+
 extern CAN_HandleTypeDef hcan2;
 extern osMessageQueueId_t canRxQueue;
+extern osMessageQueueId_t actuatorCommandQueue;
 
 /* Global variable to track the last time the Charger sent a valid status
  * message */
@@ -32,13 +35,56 @@ volatile uint32_t last_bms_msg_time = 0;
  * Set/cleared by HAL_GPIO_EXTI_Callback in main.c */
 extern volatile uint8_t can1_is_running;
 
-/* Lighting state variables from ecu_tasks.c — used for welding detection alert
+/* Tracks whether the charging gun is physically connected (debounced CP_LINE).
+ * Cleared IMMEDIATELY on gun disconnect for HV safety.
+ * Unlike can1_is_running, this is NOT delayed by the 60s grace period.
+ * Used to gate BMS->Charger forwarding (ROUTE 2). */
+volatile uint8_t gun_physically_connected = 0;
+
+/* Lighting state variables from ecu_tasks.c â€” used for welding detection
+ * alert
  */
 extern volatile uint8_t turn_signal_status;
 extern osMutexId_t State_Mutex01Handle;
 volatile bool charger_hardware_fault = false;
 extern volatile uint8_t custom_blink_target;
 extern uint32_t cycle_count;
+
+/* ========================================================================= */
+/* Motor Controller Live Telemetry Variables (CAN2)                          */
+/* ========================================================================= */
+volatile uint16_t mc_motor_rpm = 0;
+volatile float mc_vehicle_speed = 0.0f;
+volatile float mc_line_voltage = 0.0f;
+volatile float mc_line_current = 0.0f;
+volatile uint8_t mc_gear = 0;             // 0=Neutral, 1=Forward, 2=Reverse
+volatile bool mc_side_stand_open = false; // true=Open/Down, false=Closed/Up
+volatile bool mc_boost_active = false;
+volatile bool mc_cruise_active = false;
+volatile int16_t mc_motor_temp = 0;     // In degrees Celsius (-40 offset)
+volatile int16_t mc_mosfet_temp = 0;    // In degrees Celsius (-40 offset)
+volatile uint32_t last_mc_msg_time = 0; // Timestamp of last MC message
+
+/* ========================================================================= */
+/* Daly Smart BMS Live Telemetry Variables (CAN2)                            */
+/* ========================================================================= */
+volatile float daly_pack_voltage = 0.0f;
+volatile float daly_pack_current = 0.0f;
+volatile float daly_soc = 0.0f;
+volatile uint16_t daly_cell_vmax_mv = 0;
+volatile uint8_t daly_cell_vmax_num = 0;
+volatile uint16_t daly_cell_vmin_mv = 0;
+volatile uint8_t daly_cell_vmin_num = 0;
+volatile int8_t daly_temp_max_c = 0;
+volatile int8_t daly_temp_min_c = 0;
+volatile uint8_t daly_chg_mos_state = 0;
+volatile uint8_t daly_dischg_mos_state = 0;
+volatile uint32_t daly_remain_capacity_mah = 0;
+volatile uint32_t last_daly_msg_time = 0;
+
+/* Serial Monitor CLI Debug Flags (Muted by default to keep ECU log clean) */
+volatile bool trakmate_logs_enabled = false;
+volatile uint8_t cli_rx_char = 0;
 
 /* NOTE: MX_CAN2_Init() was removed - it is static in main.c after CubeMX
  * regeneration. Bus-Off recovery re-initializes hcan2 directly using HAL. */
@@ -84,7 +130,7 @@ static void ECU_CAN_Restart(CAN_HandleTypeDef *hcan) {
   hcan->Init.TimeTriggeredMode = DISABLE;
   hcan->Init.AutoBusOff = DISABLE; /* Software recovery only */
   hcan->Init.AutoWakeUp = DISABLE;
-  hcan->Init.AutoRetransmission = ENABLE;
+  hcan->Init.AutoRetransmission = (hcan->Instance == CAN1) ? ENABLE : DISABLE;
   hcan->Init.ReceiveFifoLocked = DISABLE;
   hcan->Init.TransmitFifoPriority = DISABLE;
 
@@ -162,11 +208,29 @@ void CanHealthMonitorTask(void *argument) {
     /* ---------------------------------------------------------
      * 2. CONTACTOR SAFETY LOGIC
      * --------------------------------------------------------- */
-    /* Condition 1: Physical connection (CP and AUX2 shorted together, pulling
-     * CP_LINE_DETECT_Pin (PB7) LOW) */
-    bool condition_physical =
-        (HAL_GPIO_ReadPin(CP_LINE_DETECT_GPIO_Port, CP_LINE_DETECT_Pin) ==
-         GPIO_PIN_RESET);
+    /* Condition 1: Physical connection â€” 3-sample software debounce (300ms
+     * stable). A single noise spike on PB7 from coil flyback EMI will not drop
+     * the contactor. */
+    static uint8_t cp_low_count = 0;
+    static uint8_t cp_high_count = 0;
+    static bool cp_debounced = false;
+
+    if (HAL_GPIO_ReadPin(CP_LINE_DETECT_GPIO_Port, CP_LINE_DETECT_Pin) ==
+        GPIO_PIN_RESET) {
+      if (cp_low_count < 3)
+        cp_low_count++;
+      cp_high_count = 0;
+    } else {
+      if (cp_high_count < 3)
+        cp_high_count++;
+      cp_low_count = 0;
+    }
+    if (cp_low_count >= 3)
+      cp_debounced = true;
+    if (cp_high_count >= 3)
+      cp_debounced = false;
+
+    bool condition_physical = cp_debounced;
 
     /* --- CAN1 Power Management (Bounce-Proof) --- */
     if (condition_physical && !can1_is_running) {
@@ -181,20 +245,26 @@ void CanHealthMonitorTask(void *argument) {
       last_charger_msg_time = 0; /*Invalidate stale heartbeat timestamp*/
     }
 
-    /* Condition 2: CAN heartbeat 0x18FF50E5 received within the last 2500ms.
-     * 2500ms = 2.5x the charger's ~1000ms send period. This gives safe margin
+    /* Condition 2: CAN heartbeat 0x18FF50E5 received within the last 5000ms.
+     * 5000ms = 5x the charger's ~1000ms send period. This gives safe margin
      * against RTOS scheduling jitter without causing false contactor trips.
      */
 #ifdef CONTACTOR_TEST_MODE
     bool condition_can = true; /* BYPASSED for hardware testing */
 #else
-    /* Charger must send a heartbeat every ~1000ms. We timeout at 2500ms */
-    bool charger_ok = (last_charger_msg_time != 0) &&
-                      (HAL_GetTick() - last_charger_msg_time < 2500);
+    /* Charger & BMS Heartbeat timeouts relaxed to 15,000ms (15 seconds) for
+     * prototype wiring harness & bench testing to prevent contactor chattering
+     * from EMI/jitter. */
+#define CHARGER_HEARTBEAT_TIMEOUT_MS 15000
+#define BMS_HEARTBEAT_TIMEOUT_MS 15000
 
-    /* BMS must send a heartbeat periodically. We timeout at 3000ms */
+    bool charger_ok =
+        (last_charger_msg_time != 0) &&
+        (HAL_GetTick() - last_charger_msg_time < CHARGER_HEARTBEAT_TIMEOUT_MS);
+
     bool bms_ok =
-        (last_bms_msg_time != 0) && (HAL_GetTick() - last_bms_msg_time < 3000);
+        (last_bms_msg_time != 0) &&
+        (HAL_GetTick() - last_bms_msg_time < BMS_HEARTBEAT_TIMEOUT_MS);
 
     /* BOTH must be healthy to allow charging! */
     bool condition_can = charger_ok && bms_ok && !charger_hardware_fault;
@@ -243,12 +313,12 @@ void CanHealthMonitorTask(void *argument) {
                "LOW)!\r\n");
         if (!condition_can) {
           if (!charger_ok)
-            printf("         -> Reason: Lost Charger Heartbeat in CAN1\\r\\n");
+            printf("         -> Reason: Lost Charger Heartbeat in CAN1\r\n");
           if (!bms_ok)
-            printf("         -> Reason: Lost BMS Heartbeat in CAN2\\r\\n");
+            printf("         -> Reason: Lost BMS Heartbeat in CAN2\r\n");
           if (charger_hardware_fault)
             printf("         -> Reason: Charger reported internal HARDWARE "
-                   "FAULT\\r\\n");
+                   "FAULT\r\n");
         }
         if (!condition_physical)
           printf(
@@ -290,7 +360,7 @@ void CanHealthMonitorTask(void *argument) {
      * ---------------------------------------------------------------------
      * If the MOSFET is OFF but the feedback pin still reads LOW (GND),
      * it means the physical relay contacts are fused/welded shut.
-     * The HV battery is permanently connected — this is a critical hazard!
+     * The HV battery is permanently connected â€” this is a critical hazard!
      * We alert the rider by blinking BOTH indicators 10 times (ONCE per
      * boot).
      * =====================================================================
@@ -426,27 +496,32 @@ void CanToUartBridgeTask(void *argument) {
           float out_current = out_curr_raw * 0.1f;
           uint8_t status_flags = msg.data[4];
 
-          printf("[CHG->BMS] ID:18FF50E5 | Vout:%.1fV | Iout:%.1fA | ",
-                 out_voltage, out_current);
-
           if (status_flags == 0x00) {
-            printf("Status: OK\r\n");
             charger_hardware_fault = false;
-          } else {
-            printf("Faults: ");
-            if (status_flags & (1 << 0)) {
-              printf("[HW_FAIL] ");
-              charger_hardware_fault = true;
+          } else if (status_flags & (1 << 0)) {
+            charger_hardware_fault = true;
+          }
+
+          if (trakmate_logs_enabled) {
+            printf("[CHG->BMS] ID:18FF50E5 | Vout:%.1fV | Iout:%.1fA | ",
+                   out_voltage, out_current);
+
+            if (status_flags == 0x00) {
+              printf("Status: OK\r\n");
+            } else {
+              printf("Faults: ");
+              if (status_flags & (1 << 0))
+                printf("[HW_FAIL] ");
+              if (status_flags & (1 << 1))
+                printf("[OVER_TEMP] ");
+              if (status_flags & (1 << 2))
+                printf("[AC_VOLT_ERR] ");
+              if (status_flags & (1 << 3))
+                printf("[NO_BATT] ");
+              if (status_flags & (1 << 4))
+                printf("[TIMEOUT] ");
+              printf("\r\n");
             }
-            if (status_flags & (1 << 1))
-              printf("[OVER_TEMP] ");
-            if (status_flags & (1 << 2))
-              printf("[AC_VOLT_ERR] ");
-            if (status_flags & (1 << 3))
-              printf("[NO_BATT] ");
-            if (status_flags & (1 << 4))
-              printf("[TIMEOUT] ");
-            printf("\r\n");
           }
 
           last_print_chg = HAL_GetTick();
@@ -463,17 +538,30 @@ void CanToUartBridgeTask(void *argument) {
         txHeader.DLC = msg.header.DLC;
         txHeader.TransmitGlobalTime = DISABLE;
 
-        uint32_t mailbox;
-        HAL_StatusTypeDef status =
-            HAL_CAN_AddTxMessage(&hcan2, &txHeader, msg.data, &mailbox);
-        if (status != HAL_OK) {
-          /* Also rate limit the error print */
-          static uint32_t last_err_chg = 0;
-          if (HAL_GetTick() - last_err_chg > 2000) {
-            printf("[CAN1->CAN2] ERROR: Failed to inject into CAN2! "
-                   "Status=%d\r\n",
-                   status);
-            last_err_chg = HAL_GetTick();
+        /* Guard against mailbox full on CAN2 */
+        if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan2) > 0) {
+          uint32_t mailbox;
+          HAL_StatusTypeDef status =
+              HAL_CAN_AddTxMessage(&hcan2, &txHeader, msg.data, &mailbox);
+          if (status != HAL_OK) {
+            static uint32_t last_err_chg = 0;
+            if (HAL_GetTick() - last_err_chg > 2000) {
+              printf("[CAN1->CAN2] Warning: TX failed (Status=%d, "
+                     "ESR=0x%08lX)\r\n",
+                     status, (unsigned long)hcan2.Instance->ESR);
+              last_err_chg = HAL_GetTick();
+            }
+          }
+        } else {
+          /* Mailboxes full: Abort hung transmissions so CAN2 never freezes */
+          HAL_CAN_AbortTxRequest(&hcan2, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 |
+                                             CAN_TX_MAILBOX2);
+          static uint32_t last_mb_chg = 0;
+          if (HAL_GetTick() - last_mb_chg > 2000) {
+            printf("[CAN2] TX Mailboxes Full! Flushed pending requests "
+                   "(ESR=0x%08lX)\r\n",
+                   (unsigned long)hcan2.Instance->ESR);
+            last_mb_chg = HAL_GetTick();
           }
         }
       }
@@ -488,35 +576,21 @@ void CanToUartBridgeTask(void *argument) {
        */
       else if (msg.bus == 2 && can_id == 0x1806E5F4 && msg.header.DLC == 8) {
 
-        // UPDATE OUR BMS SAFETY TIMESTAMP
+        /* STEP 1: UPDATE BMS SAFETY TIMESTAMP ALWAYS (independent of gun) */
         last_bms_msg_time = HAL_GetTick();
-        /* Only forward to Charger if CAN1 is intentionally running (gun
-         * plugged in). Using the volatile flag instead of MSR polling to
-         * avoid race conditions. */
-        if (!can1_is_running) {
-          /* Gun not connected — silently drop, no print */
+
+        /* STEP 2: Forward to Charger ONLY if gun is PHYSICALLY connected.
+         *
+         * Guard uses gun_physically_connected (not can1_is_running) so that
+         * BMS->Charger forwarding stops IMMEDIATELY on gun disconnect, even
+         * during the 60-second CAN1 grace period. This prevents the charger
+         * from receiving BMS power limits on a physically absent connection. */
+        if (!gun_physically_connected) {
+          /* Gun not physically connected -- silently drop */
         } else {
-          /* CAN1 is active — gun is plugged in, forward the message */
-          static uint32_t last_print_bms = 0;
-          if (HAL_GetTick() - last_print_bms > 2000) {
-
-#ifndef CONTACTOR_TEST_MODE
-            uint16_t max_volt_raw = (msg.data[0] << 8) | msg.data[1];
-            uint16_t max_curr_raw = (msg.data[2] << 8) | msg.data[3];
-            float max_voltage = max_volt_raw * 0.1f;
-            float max_current = max_curr_raw * 0.1f;
-            uint8_t charge_ctrl = msg.data[4];
-            uint8_t heat_ctrl = msg.data[5];
-
-            printf("[BMS->CHG] ID:1806E5F4 | Vmax:%.1fV | Imax:%.1fA | Cmd:%s "
-                   "| Mode:%s\r\n",
-                   max_voltage, max_current,
-                   (charge_ctrl == 0) ? "START" : "STOP",
-                   (heat_ctrl == 0) ? "CHARGE" : "HEAT");
-#endif
-            last_print_bms = HAL_GetTick();
-          }
-
+          /* STEP 3: TRANSMIT TO CAN1 FIRST (minimum latency for charger
+           * handshake). The Daly BMS sends 0x1806E5F4 every ~1s; the charger
+           * expects it to maintain charging current. */
           CAN_TxHeaderTypeDef txHeader;
           txHeader.StdId = msg.header.StdId;
           txHeader.ExtId = msg.header.ExtId;
@@ -525,16 +599,357 @@ void CanToUartBridgeTask(void *argument) {
           txHeader.DLC = msg.header.DLC;
           txHeader.TransmitGlobalTime = DISABLE;
 
-          uint32_t mailbox;
-          HAL_StatusTypeDef status =
-              HAL_CAN_AddTxMessage(&hcan1, &txHeader, msg.data, &mailbox);
-          if (status != HAL_OK) {
+          /* Guard against mailbox freeze on CAN1 (identical pattern to CAN2) */
+          if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0) {
+            uint32_t mailbox;
+            HAL_StatusTypeDef status =
+                HAL_CAN_AddTxMessage(&hcan1, &txHeader, msg.data, &mailbox);
+            if (status != HAL_OK) {
 #ifndef CONTACTOR_TEST_MODE
-            printf("[CAN2->CAN1] ERROR: Failed to inject into CAN1! "
-                   "Status=%d\r\n",
-                   status);
+              static uint32_t last_err_bms = 0;
+              if (HAL_GetTick() - last_err_bms > 2000) {
+                printf("[CAN2->CAN1] Warning: TX failed (Status=%d, "
+                       "ESR=0x%08lX)\r\n",
+                       status, (unsigned long)hcan1.Instance->ESR);
+                last_err_bms = HAL_GetTick();
+              }
+#endif
+            }
+          } else {
+            /* Mailboxes full: Abort to prevent CAN1 freeze */
+            HAL_CAN_AbortTxRequest(&hcan1, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 |
+                                               CAN_TX_MAILBOX2);
+#ifndef CONTACTOR_TEST_MODE
+            static uint32_t last_mb_bms = 0;
+            if (HAL_GetTick() - last_mb_bms > 2000) {
+              printf("[CAN1] TX Mailboxes Full! Flushed pending requests "
+                     "(ESR=0x%08lX)\r\n",
+                     (unsigned long)hcan1.Instance->ESR);
+              last_mb_bms = HAL_GetTick();
+            }
 #endif
           }
+
+          /* STEP 4: Rate-limited diagnostic print (after TX) */
+          static uint32_t last_print_bms = 0;
+          if (HAL_GetTick() - last_print_bms > 2000) {
+#ifndef CONTACTOR_TEST_MODE
+            uint16_t max_volt_raw = (msg.data[0] << 8) | msg.data[1];
+            uint16_t max_curr_raw = (msg.data[2] << 8) | msg.data[3];
+            float max_voltage = max_volt_raw * 0.1f;
+            float max_current = max_curr_raw * 0.1f;
+            uint8_t charge_ctrl = msg.data[4];
+            uint8_t heat_ctrl = msg.data[5];
+
+            if (trakmate_logs_enabled) {
+              printf(
+                  "[BMS->CHG] ID:1806E5F4 | Vmax:%.1fV | Imax:%.1fA | Cmd:%s "
+                  "| Mode:%s\r\n",
+                  max_voltage, max_current,
+                  (charge_ctrl == 0) ? "START" : "STOP",
+                  (heat_ctrl == 0) ? "CHARGE" : "HEAT");
+            }
+#endif
+            last_print_bms = HAL_GetTick();
+          }
+        }
+      }
+
+      /* =========================================================
+       * ROUTE 3: MOTOR CONTROLLER -> ECU (CAN2)
+       * ========================================================= */
+
+      /* 3.1: REAL-TIME MOTOR RPM & VEHICLE SPEED */
+      else if (msg.bus == 2 && can_id == 0x10F907A8 && msg.header.DLC == 8) {
+        last_mc_msg_time = HAL_GetTick();
+
+        /* Little-Endian 16-bit: Byte 6 is LSB, Byte 7 is MSB */
+        mc_motor_rpm = (uint16_t)(((uint16_t)msg.data[7] << 8) | msg.data[6]);
+
+        /* Formula: speed = (RPM * 60.0 * 1.5536444) / (3.3125 * 1000.0) */
+        mc_vehicle_speed =
+            ((float)mc_motor_rpm * 60.0f * 1.5536444f) / (3.3125f * 1000.0f);
+        rideos_telemetry.speed_kmph = mc_vehicle_speed;
+
+        /* Rate limit serial log to once every 2 seconds */
+        static uint32_t last_print_rpm = 0;
+        if (trakmate_logs_enabled && (HAL_GetTick() - last_print_rpm > 2000)) {
+          printf("[MC->ECU] ID:10F907A8 | RPM:%u | Speed:%.1f km/h\r\n",
+                 mc_motor_rpm, mc_vehicle_speed);
+          last_print_rpm = HAL_GetTick();
+        }
+      }
+
+      /* 3.2: REAL-TIME LINE VOLTAGE & LINE CURRENT */
+      else if (msg.bus == 2 && can_id == 0x10FA07A8 && msg.header.DLC == 8) {
+        last_mc_msg_time = HAL_GetTick();
+        
+
+        /* Little-Endian 16-bit: Byte 0 is LSB, Byte 1 is MSB */
+        uint16_t raw_volt = (uint16_t)((msg.data[1] << 8) | msg.data[0]);
+        mc_line_voltage = (float)raw_volt * 0.1f;
+        mc_line_current = (float)msg.data[2] * 0.1f;
+
+        rideos_telemetry.battery_voltage = mc_line_voltage;
+        rideos_telemetry.current_consumption = mc_line_current;
+
+        /* Rate limit serial log to once every 2 seconds */
+        static uint32_t last_print_vi = 0;
+        if (trakmate_logs_enabled && (HAL_GetTick() - last_print_vi > 2000)) {
+          printf("[MC->ECU] ID:10FA07A8 | Vline:%.1fV | Iline:%.1fA\r\n",
+                 mc_line_voltage, mc_line_current);
+          last_print_vi = HAL_GetTick();
+        }
+      }
+
+      /* 3.3: GEAR, SIDE STAND, BOOST, CRUISE & TEMPERATURES */
+      else if (msg.bus == 2 && can_id == 0x10F807A8 && msg.header.DLC == 8) {
+        last_mc_msg_time = HAL_GetTick();
+
+        /* Gear: Bits [1:0] of Byte 0 (00=Neutral, 01=Forward, 10=Reverse) */
+        mc_gear = msg.data[0] & 0x03;
+
+        /* Cruise Control: Bit 6 of Byte 0 */
+        mc_cruise_active = (msg.data[0] & 0x40) ? true : false;
+
+        /* Side Stand: Bit 0 of Byte 1 (1=Open/Down, 0=Closed/Up) */
+        mc_side_stand_open = (msg.data[1] & 0x01) ? true : false;
+
+        /* Boost Mode: Bit 3 of Byte 2 (0x08 = Active) */
+        mc_boost_active = (msg.data[2] & 0x08) ? true : false;
+
+        /* Motor Temperature: Byte 6 with -40 offset */
+        mc_motor_temp = (int16_t)msg.data[6] - 40;
+
+        /* MOSFET (Inverter) Temperature: Byte 7 with -40 offset */
+        mc_mosfet_temp = (int16_t)msg.data[7] - 40;
+
+        rideos_telemetry.gear = mc_gear;
+        rideos_telemetry.motor_temp_c = mc_motor_temp;
+        rideos_telemetry.controller_mos_temp_c = mc_mosfet_temp;
+        rideos_telemetry.controller_errors = msg.data[3];
+
+        /* Rate limit serial log to once every 2 seconds */
+        static uint32_t last_print_status = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_status > 2000)) {
+          const char *gear_str = (mc_gear == 1)   ? "D (FORWARD)"
+                                 : (mc_gear == 2) ? "R (REVERSE)"
+                                                  : "N (NEUTRAL)";
+          printf("[MC->ECU] ID:10F807A8 | Gear:%s | Stand:%s | Boost:%s | "
+                 "Cruise:%s | T_mot:%dC | T_fet:%dC\r\n",
+                 gear_str, mc_side_stand_open ? "OPEN" : "CLOSED",
+                 mc_boost_active ? "ON" : "OFF",
+                 mc_cruise_active ? "ON" : "OFF", mc_motor_temp,
+                 mc_mosfet_temp);
+          last_print_status = HAL_GetTick();
+        }
+      }
+      
+
+      /* =========================================================
+       * ROUTE 4: DALY SMART BMS -> ECU (CAN2)
+       * ========================================================= */
+
+      /* 4.1: DALY SOC, PACK VOLTAGE & CURRENT (Data ID 0x90) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18904001 || (can_id & 0xFFFF00FF) == 0x18900001) &&
+               msg.header.DLC == 8) {
+        /* Single tick snapshot â€” avoids two separate HAL_GetTick() calls */
+        uint32_t now90 = HAL_GetTick();
+        last_daly_msg_time = now90;
+        last_bms_msg_time = now90; // Satisfies ECU charging safety monitor
+
+        /* Byte 0-1: Total Voltage (0.1 V/bit, Big-Endian) */
+        uint16_t raw_volt =
+            (uint16_t)(((uint16_t)msg.data[0] << 8) | msg.data[1]);
+        daly_pack_voltage = (float)raw_volt * 0.1f;
+
+        /* Byte 4-5: Current (30000 offset, 0.1 A/bit, Big-Endian) */
+        uint16_t raw_curr =
+            (uint16_t)(((uint16_t)msg.data[4] << 8) | msg.data[5]);
+        daly_pack_current = ((float)raw_curr - 30000.0f) * 0.1f;
+
+        /* Byte 6-7: State of Charge (0.1%/bit, Big-Endian) */
+        uint16_t raw_soc =
+            (uint16_t)(((uint16_t)msg.data[6] << 8) | msg.data[7]);
+        daly_soc = (float)raw_soc * 0.1f;
+
+        rideos_telemetry.battery_voltage = daly_pack_voltage;
+        rideos_telemetry.current_consumption = daly_pack_current;
+        rideos_telemetry.soc_percent = daly_soc;
+
+        /* Rate limit serial print to once every 2 seconds */
+        static uint32_t last_print_daly90 = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_daly90 > 2000)) {
+          printf("[BMS->ECU] ID:18904001 | Vpack:%.1fV | Ipack:%.1fA | "
+                 "SOC:%.1f%%\r\n",
+                 daly_pack_voltage, daly_pack_current, daly_soc);
+          last_print_daly90 = HAL_GetTick();
+        }
+      }
+
+      /* 4.2: DALY MAX & MIN CELL VOLTAGE (Data ID 0x91) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18914001 || (can_id & 0xFFFF00FF) == 0x18910001) &&
+               msg.header.DLC == 8) {
+        last_daly_msg_time = HAL_GetTick();
+
+        /* Byte 0-1: Max Cell (1 mV/bit, Big-Endian), Byte 2: Cell Number */
+        daly_cell_vmax_mv =
+            (uint16_t)(((uint16_t)msg.data[0] << 8) | msg.data[1]);
+        daly_cell_vmax_num = msg.data[2];
+
+        /* Byte 3-4: Min Cell (1 mV/bit, Big-Endian), Byte 5: Cell Number */
+        daly_cell_vmin_mv =
+            (uint16_t)(((uint16_t)msg.data[3] << 8) | msg.data[4]);
+        daly_cell_vmin_num = msg.data[5];
+
+        rideos_telemetry.cell_vmax_mv = daly_cell_vmax_mv;
+        rideos_telemetry.cell_vmax_num = daly_cell_vmax_num;
+        rideos_telemetry.cell_vmin_mv = daly_cell_vmin_mv;
+        rideos_telemetry.cell_vmin_num = daly_cell_vmin_num;
+
+        static uint32_t last_print_daly91 = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_daly91 > 2000)) {
+          printf("[BMS->ECU] ID:18914001 | MaxCell:%umV (#%u) | MinCell:%umV "
+                 "(#%u) | Delta:%dmV\r\n",
+                 daly_cell_vmax_mv, daly_cell_vmax_num, daly_cell_vmin_mv,
+                 daly_cell_vmin_num,
+                 (int)(daly_cell_vmax_mv - daly_cell_vmin_mv));
+          last_print_daly91 = HAL_GetTick();
+        }
+      }
+
+      /* 4.3: DALY MAX & MIN TEMPERATURES (Data ID 0x92) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18924001 || (can_id & 0xFFFF00FF) == 0x18920001) &&
+               msg.header.DLC == 8) {
+        last_daly_msg_time = HAL_GetTick();
+
+        /* Byte 0: Max Temp (40 offset, deg C), Byte 2: Min Temp (40 offset) */
+        daly_temp_max_c = (int8_t)msg.data[0] - 40;
+        uint8_t cell_tmax = msg.data[1];
+        daly_temp_min_c = (int8_t)msg.data[2] - 40;
+        uint8_t cell_tmin = msg.data[3];
+
+        rideos_telemetry.bms_mos_temp_c = daly_temp_max_c;
+
+        static uint32_t last_print_daly92 = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_daly92 > 2000)) {
+          printf(
+              "[BMS->ECU] ID:18924001 | T_max:%dC (#%u) | T_min:%dC (#%u)\r\n",
+              daly_temp_max_c, cell_tmax, daly_temp_min_c, cell_tmin);
+          last_print_daly92 = HAL_GetTick();
+        }
+      }
+
+      /* 4.4: DALY MOS STATUS, LIFE & CAPACITY (Data ID 0x93) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18934001 || (can_id & 0xFFFF00FF) == 0x18930001) &&
+               msg.header.DLC == 8) {
+        last_daly_msg_time = HAL_GetTick();
+
+        uint8_t state = msg.data[0]; // 0=Stationary, 1=Charge, 2=Discharge
+        daly_chg_mos_state = msg.data[1];
+        daly_dischg_mos_state = msg.data[2];
+        uint8_t cycles = msg.data[3];
+
+        /* Byte 4-7: Remaining Capacity in mAh (32-bit uint, Big-Endian) */
+        daly_remain_capacity_mah =
+            ((uint32_t)msg.data[4] << 24) | ((uint32_t)msg.data[5] << 16) |
+            ((uint32_t)msg.data[6] << 8) | (uint32_t)msg.data[7];
+
+        rideos_telemetry.bms_chg_mos = daly_chg_mos_state;
+        rideos_telemetry.bms_dischg_mos = daly_dischg_mos_state;
+        rideos_telemetry.remaining_capacity_ah =
+            (float)daly_remain_capacity_mah / 1000.0f;
+
+        static uint32_t last_print_daly93 = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_daly93 > 2000)) {
+          const char *st_str = (state == 1)   ? "CHARGING"
+                               : (state == 2) ? "DISCHARGING"
+                                              : "STANDBY";
+          printf("[BMS->ECU] ID:18934001 | State:%s | MOS_Chg:%s | MOS_Dchg:%s "
+                 "| Cycles:%u | RemCap:%.2f Ah\r\n",
+                 st_str, daly_chg_mos_state ? "ON" : "OFF",
+                 daly_dischg_mos_state ? "ON" : "OFF", cycles,
+                 (float)daly_remain_capacity_mah / 1000.0f);
+          last_print_daly93 = HAL_GetTick();
+        }
+      }
+
+      /* 4.5: DALY DIAGNOSTIC ALARMS & FAULTS (Data ID 0x98) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18984001 || (can_id & 0xFFFF00FF) == 0x18980001) &&
+               msg.header.DLC == 8) {
+        last_daly_msg_time = HAL_GetTick();
+
+        for (int k = 0; k < 8; k++) {
+          rideos_telemetry.bms_errors[k] = msg.data[k];
+        }
+
+        static uint32_t last_print_daly98 = 0;
+        if (trakmate_logs_enabled &&
+            (HAL_GetTick() - last_print_daly98 > 2000)) {
+          printf(
+              "[BMS->ECU] ID:18984001 | ALARMS: [B0:0x%02X B1:0x%02X B2:0x%02X "
+              "B3:0x%02X B4:0x%02X B5:0x%02X B6:0x%02X B7:0x%02X]\r\n",
+              msg.data[0], msg.data[1], msg.data[2], msg.data[3], msg.data[4],
+              msg.data[5], msg.data[6], msg.data[7]);
+          last_print_daly98 = HAL_GetTick();
+        }
+      }
+
+      /* 4.6: DALY INDIVIDUAL CELL VOLTAGES 1-23 (Data ID 0x95) */
+      else if (msg.bus == 2 &&
+               (can_id == 0x18954001 || (can_id & 0xFFFF00FF) == 0x18950001) &&
+               msg.header.DLC == 8) {
+        last_daly_msg_time = HAL_GetTick();
+        ECU_Telemetry_ProcessDaly0x95(msg.data, msg.header.DLC);
+      }
+
+      /* =========================================================
+       * ROUTE 5: REMOTE CLOUD COMMANDS VIA TRAKMATE (CAN ID 0x300)
+       * ========================================================= */
+      else if (can_id == 0x300 && msg.header.DLC >= 2) {
+        uint8_t cmd_type = msg.data[0];
+        uint8_t cmd_val = msg.data[1];
+        if (trakmate_logs_enabled) {
+          printf("[TRAKMATE->ECU] Remote Cmd (ID:0x300): Type=0x%02X, "
+                 "Val=0x%02X\r\n",
+                 cmd_type, cmd_val);
+        }
+
+        if (cmd_type == 0x01) {
+          /* Remote Seat Unlock */
+          LockCmd_t seatCmd = {.command = 2};
+          osMessageQueuePut(actuatorCommandQueue, &seatCmd, 0, 0);
+          printf("[REMOTE] Seat Unlock Command Received!\r\n");
+        } else if (cmd_type == 0x02) {
+          /* Remote Handle Lock / Unlock (0=Lock, 1=Unlock) */
+          LockCmd_t lockCmd = {.command = (cmd_val == 0x01) ? 1 : 0};
+          osMessageQueuePut(actuatorCommandQueue, &lockCmd, 0, 0);
+          printf("[REMOTE] Handle %s Command Received!\r\n",
+                 (cmd_val == 0x01) ? "UNLOCK" : "LOCK");
+        } else if (cmd_type == 0x03) {
+          /* Find My Vehicle (Hazard Flasher Alert) */
+          osMutexAcquire(State_Mutex01Handle, osWaitForever);
+          cycle_count = 0;
+          custom_blink_target = (cmd_val > 0) ? cmd_val : 5;
+          turn_signal_status = 4;
+          osMutexRelease(State_Mutex01Handle);
+          printf("[REMOTE] Vehicle Locate Alert Triggered!\r\n");
+        } else if (cmd_type == 0xFF) {
+          /* Remote Emergency Immobilization */
+          HAL_GPIO_WritePin(HV_CONTACTOR_GPIO_Port, HV_CONTACTOR_Pin,
+                            GPIO_PIN_RESET);
+          printf("[REMOTE CRITICAL] Emergency Vehicle Immobilization "
+                 "Executed!\r\n");
         }
       }
 

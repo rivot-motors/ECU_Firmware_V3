@@ -34,6 +34,9 @@
 #include "FreeRTOS.h"
 #include "semphr.h"
 #include "task.h"
+#include "main.h"
+
+extern UART_HandleTypeDef huart2;
 
 /* Variables */
 extern int __io_putchar(int ch) __attribute__((weak));
@@ -79,19 +82,20 @@ static SemaphoreHandle_t _printf_mutex = NULL;
 void printf_mutex_init(void) {
   _printf_mutex = xSemaphoreCreateMutexStatic(&_printf_mutex_buf);
 }
-__attribute__((weak)) int _write(int file, char *ptr, int len) {
-
+int _write(int file, char *ptr, int len) {
   (void)file;
-  /* If the scheduler is running AND the mutex exists, protect the write. */
+  /* If the scheduler is running, mutex exists, AND not in an ISR context */
   BaseType_t scheduler_running =
       xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
-  if (scheduler_running && _printf_mutex != NULL) {
+  BaseType_t in_isr = (__get_IPSR() != 0);
+
+  if (scheduler_running && _printf_mutex != NULL && !in_isr) {
     xSemaphoreTake(_printf_mutex, portMAX_DELAY);
   }
-  for (int DataIdx = 0; DataIdx < len; DataIdx++) {
-    __io_putchar(*ptr++);
-  }
-  if (scheduler_running && _printf_mutex != NULL) {
+
+  HAL_UART_Transmit(&huart2, (uint8_t *)ptr, len, HAL_MAX_DELAY);
+
+  if (scheduler_running && _printf_mutex != NULL && !in_isr) {
     xSemaphoreGive(_printf_mutex);
   }
   return len;

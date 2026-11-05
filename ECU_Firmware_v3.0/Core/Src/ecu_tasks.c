@@ -1,4 +1,4 @@
-/**
+﻿/**
  ******************************************************************************
  * @file    ecu_tasks.c
  * @brief   Vehicle Application & Telemetry RTOS Tasks
@@ -25,6 +25,7 @@
 #include "FreeRTOS.h"
 #include "cmsis_os2.h"
 #include "ecu_actuators.h"
+#include "ecu_telemetry.h"
 #include "ecu_uart.h"
 #include "task.h"
 #include <stdio.h>
@@ -136,18 +137,23 @@ void VcuCommandDispatcherTask(void *argument) {
         }
       } break;
 
-      case 0x07: // 12V Aux Switching Task (Boost Converter)
+      case 0x07: // Vehicle Ignition & 12V Aux Switching Task
         // Edge detection: Only trigger if the state actually changes
         if (cmd.data[0] != led_w1_state) {
           if (cmd.data[0] == 0x01) {
-            printf("[VCU] 12V Aux Power & Boost Converter turned ON\r\n");
-            HAL_GPIO_WritePin(SWITCHING_12V_PORT, SWITCHING_12V, GPIO_PIN_SET);
+            printf("[VCU] Vehicle Ignition ON (12V Switched Rail Active)\r\n");
+            HAL_GPIO_WritePin(VEHICLE_IGNITION_PORT, VEHICLE_IGNITION,
+                              GPIO_PIN_SET);
             led_w1_state = 1;
           } else {
-            printf("[VCU] 12V Aux Power & Boost Converter turned OFF\r\n");
-            HAL_GPIO_WritePin(SWITCHING_12V_PORT, SWITCHING_12V,
+            printf("[VCU] Vehicle Ignition OFF (12V Switched Rail Cut)\r\n");
+            HAL_GPIO_WritePin(VEHICLE_IGNITION_PORT, VEHICLE_IGNITION,
                               GPIO_PIN_RESET);
             led_w1_state = 0;
+
+            /* Snapshot current trip as last_trip_km and reset current trip */
+            rideos_telemetry.last_trip_km = rideos_telemetry.trip_km;
+            rideos_telemetry.trip_km = 0.0f;
           }
         }
         break;
@@ -209,15 +215,30 @@ extern IWDG_HandleTypeDef hiwdg;
 
 void TelemetryHeartbeatTask(void *argument) {
   osDelay(20);
-  printf("[TASK] Telemetry Heartbeat Started\r\n");
+  printf("[TASK] Telemetry Heartbeat & TrakMate Gateway Started\r\n");
+  uint8_t tick_count_100ms = 0;
+
   for (;;) {
-    send_heartbeat_to_vcu(turn_signal_status_1);
+    /* 1. Run Telemetry Math every 100ms (Coulomb counting, trip, range, power
+     * states) */
+    ECU_Telemetry_Update(100);
 
-    /* Pet the Watchdog (IWDG) every 1000ms.
-     * If this task stops running, the MCU will reset in 3 seconds. */
-    HAL_IWDG_Refresh(&hiwdg);
+    /* 2. Broadcast Method B frames (0x100 - 0x10A) to TrakMate over CAN2 */
+    ECU_Telemetry_BroadcastToTrakmate();
 
-    osDelay(1000);
+    /* 3. Every 1000ms (10 x 100ms): Send VCU UART Heartbeat & Refresh Watchdog
+     */
+    tick_count_100ms++;
+    if (tick_count_100ms >= 10) {
+      send_heartbeat_to_vcu(turn_signal_status_1);
+
+      /* Pet the Watchdog (IWDG) every 1000ms.
+       * If this task stops running, the MCU will reset in 3 seconds. */
+      HAL_IWDG_Refresh(&hiwdg);
+      tick_count_100ms = 0;
+    }
+
+    osDelay(100);
   }
 }
 
@@ -239,9 +260,7 @@ void VehicleLightingTask(void *argument) {
   uint32_t blink_timer = 0;
   uint8_t blink_state = 0;
   // uint32_t cycle_count = 0;
-  uint8_t left_prev = GPIO_PIN_SET;
-  uint8_t right_prev = GPIO_PIN_SET;
-  uint8_t pb2_prev = GPIO_PIN_SET;
+  /* left_prev / right_prev replaced by static debounce counters (left_db/right_db) inside the loop */
 
   uint8_t pc8_prev = HAL_GPIO_ReadPin(HIGH_BEAM_PORT, HIGH_BEAM_PIN);
   uint8_t pc8_press_count = 0;
@@ -258,39 +277,99 @@ void VehicleLightingTask(void *argument) {
         HAL_GPIO_ReadPin(OFF_INDICATOR_INP_PORT, OFF_INDICATOR_INP);
     uint8_t haz_inp = HAL_GPIO_ReadPin(HAZARD_INP_PORT, HAZARDAS);
     uint8_t pc8 = HAL_GPIO_ReadPin(HIGH_BEAM_PORT, HIGH_BEAM_PIN);
-    osMutexAcquire(State_Mutex01Handle, osWaitForever);
-    if (off_inp == GPIO_PIN_RESET && pb2_prev == GPIO_PIN_SET) {
-      printf("[GPIO] Indicator Switch Canceled (OFF)\\r\\n");
-      if (turn_signal_status != 4) { turn_signal_status = 0; cycle_count = 0; }
+    /* PB2 (OFF/Cancel) software debounce: 3 consecutive 10ms samples (30ms stable filter).
+     * Prevents 12V inrush EMI on the wiring harness from generating a false
+     * [GPIO] Indicator Switch Canceled event every time the vehicle unlocks. */
+    static uint8_t off_low_count  = 0;
+    static uint8_t off_high_count = 0;
+    static uint8_t off_debounced  = GPIO_PIN_SET; /* SET = Released */
+    if (off_inp == GPIO_PIN_RESET) {
+      if (off_low_count  < 3) off_low_count++;
+      off_high_count = 0;
+    } else {
+      if (off_high_count < 3) off_high_count++;
+      off_low_count = 0;
     }
-    pb2_prev = off_inp;
+    uint8_t off_prev_stable = off_debounced;
+    if (off_low_count  >= 3) off_debounced = GPIO_PIN_RESET;
+    if (off_high_count >= 3) off_debounced = GPIO_PIN_SET;
+
+    osMutexAcquire(State_Mutex01Handle, osWaitForever);
+    if (off_debounced == GPIO_PIN_RESET && off_prev_stable == GPIO_PIN_SET) {
+      /* Do not cancel if Hazard mode (status 3 or 4) is active */
+      if (turn_signal_status != 3 && turn_signal_status != 4) {
+        printf("[GPIO] Indicator Switch Canceled (OFF)\r\n");
+        turn_signal_status = 0;
+        cycle_count = 0;
+      }
+    }
+
+    /* Hazard switch software debounce: 5 consecutive 10ms samples (50ms stable filter)
+     * Rejects mechanical contact bounce and EMI spikes from 12V lamps / wiring harness. */
+    static uint8_t haz_low_count = 0;
+    static uint8_t haz_high_count = 0;
+    static uint8_t haz_debounced_state = GPIO_PIN_SET; /* SET = Released / OFF */
 
     if (haz_inp == GPIO_PIN_RESET) {
+      if (haz_low_count < 5) haz_low_count++;
+      haz_high_count = 0;
+    } else {
+      if (haz_high_count < 5) haz_high_count++;
+      haz_low_count = 0;
+    }
+
+    if (haz_low_count >= 5 && haz_debounced_state != GPIO_PIN_RESET) {
+      haz_debounced_state = GPIO_PIN_RESET;
       if (turn_signal_status != 3 && turn_signal_status != 4) {
-        printf("[GPIO] Hazard Switch turned ON\\r\\n");
+        printf("[GPIO] Hazard Switch turned ON\r\n");
         saved_turn_signal = turn_signal_status;
         turn_signal_status = 3;
       }
-    } else {
+    } else if (haz_high_count >= 5 && haz_debounced_state != GPIO_PIN_SET) {
+      haz_debounced_state = GPIO_PIN_SET;
       if (turn_signal_status == 3) {
-        printf("[GPIO] Hazard Switch turned OFF\\r\\n");
+        printf("[GPIO] Hazard Switch turned OFF\r\n");
         turn_signal_status = saved_turn_signal;
       }
     }
 
+    /* PC0 (Left) / PB1 (Right) indicator inputs — 3-sample integrator debounce (30ms).
+     * Wiring harness picks up EMI from 12V lamp switching; raw edge-detect would
+     * misfire when the switched rail powers on. */
+    static uint8_t left_low_cnt = 0,  left_high_cnt = 0,  left_db  = GPIO_PIN_SET;
+    static uint8_t right_low_cnt = 0, right_high_cnt = 0, right_db = GPIO_PIN_SET;
+    if (left_inp == GPIO_PIN_RESET) {
+      if (left_low_cnt  < 3) left_low_cnt++;
+      left_high_cnt = 0;
+    } else {
+      if (left_high_cnt < 3) left_high_cnt++;
+      left_low_cnt = 0;
+    }
+    if (right_inp == GPIO_PIN_RESET) {
+      if (right_low_cnt  < 3) right_low_cnt++;
+      right_high_cnt = 0;
+    } else {
+      if (right_high_cnt < 3) right_high_cnt++;
+      right_low_cnt = 0;
+    }
+    uint8_t left_prev_stable  = left_db;
+    uint8_t right_prev_stable = right_db;
+    if (left_low_cnt   >= 3) left_db  = GPIO_PIN_RESET;
+    if (left_high_cnt  >= 3) left_db  = GPIO_PIN_SET;
+    if (right_low_cnt  >= 3) right_db = GPIO_PIN_RESET;
+    if (right_high_cnt >= 3) right_db = GPIO_PIN_SET;
+
     if (turn_signal_status != 3 && turn_signal_status != 4) {
-      if (left_inp == GPIO_PIN_RESET && left_prev == GPIO_PIN_SET) {
-        printf("[GPIO] Left Indicator Switch turned ON\\r\\n");
+      if (left_db == GPIO_PIN_RESET && left_prev_stable == GPIO_PIN_SET) {
+        printf("[GPIO] Left Indicator Switch turned ON\r\n");
         turn_signal_status = 1;
         cycle_count = 0;
       }
-      left_prev = left_inp;
-      if (right_inp == GPIO_PIN_RESET && right_prev == GPIO_PIN_SET) {
-        printf("[GPIO] Right Indicator Switch turned ON\\r\\n");
+      if (right_db == GPIO_PIN_RESET && right_prev_stable == GPIO_PIN_SET) {
+        printf("[GPIO] Right Indicator Switch turned ON\r\n");
         turn_signal_status = 2;
         cycle_count = 0;
       }
-      right_prev = right_inp;
     }
     osMutexRelease(State_Mutex01Handle);
 
@@ -320,7 +399,7 @@ void VehicleLightingTask(void *argument) {
           HAL_GPIO_WritePin(LH_INDICATOR_SIG_OP_PORT, LH_INDICATOR_SIG_OP,
                             GPIO_PIN_RESET);
           turn_signal_status_1 = 0;
-          
+          cycle_count++;
         }
         HAL_GPIO_WritePin(RH_INDICATOR_SIG_OP_PORT, RH_INDICATOR_SIG_OP,
                           GPIO_PIN_RESET);
@@ -342,7 +421,7 @@ void VehicleLightingTask(void *argument) {
           HAL_GPIO_WritePin(RH_INDICATOR_SIG_OP_PORT, RH_INDICATOR_SIG_OP,
                             GPIO_PIN_RESET);
           turn_signal_status_1 = 0;
-          
+          cycle_count++;
         }
         HAL_GPIO_WritePin(LH_INDICATOR_SIG_OP_PORT, LH_INDICATOR_SIG_OP,
                           GPIO_PIN_RESET);
@@ -410,7 +489,7 @@ void VehicleLightingTask(void *argument) {
           /* CRITICAL: A full "blink" is complete only after the lights turn
            * OFF. We increment our counter here to track how many full blinks
            * have occurred. */
-          
+          cycle_count++;
         }
       }
       break;
@@ -504,20 +583,17 @@ void SeatUnlockButtonTask(void *argument) {
 /* 5. BRAKE MONITOR TASK                                                     */
 /* ========================================================================= */
 /**
- * @brief Monitors the digital Push-to-Off brake switch on PA0.
- *        - Switch released (at rest): contacts closed to GND (LOW) -> Tail Lamp
- * OFF, DAC = 0.8V
- *        - Switch pulled (engaged): contacts open, pulled to 3.3V (HIGH) ->
- * Tail Lamp ON, DAC = 2.5V
+ * @brief Monitors the digital brake switch on PA0 (Active LOW, Pull-up).
+ *        - Switch released (3.3V / HIGH): Tail Lamp OFF, DAC = 0.8V
+ *        - Switch pressed (0.0V / LOW):  Tail Lamp ON,  DAC = 2.5V
  */
 void BrakeMonitorTask(void *argument) {
   osDelay(50);
-  printf("[TASK] Brake Monitor Started (Push-to-Off Switch PA0, Regen DAC "
-         "PA4)\r\n");
+  printf("[TASK] Brake Monitor Started (Brake Switch PA0, Regen DAC PA4)\r\n");
   uint8_t brake_state = 0; /* 0 = Released, 1 = Pulled */
   uint8_t high_count = 0, low_count = 0;
 
-  /* Initialize outputs to released state */
+  /* Initialize outputs to released state (3.3V at rest -> 0.8V DAC, Tail Lamp OFF) */
   HAL_GPIO_WritePin(TAIL_LAMP_SIG_OP_PORT, TAIL_LAMP_SIG_OP, GPIO_PIN_RESET);
   HAL_DAC_SetValue(&hdac, BRAKE_REGEN_DAC_CH, DAC_ALIGN_12B_R,
                    BRAKE_REGEN_DAC_VAL_RELEASED);
@@ -525,11 +601,11 @@ void BrakeMonitorTask(void *argument) {
   for (;;) {
     GPIO_PinState pin_state = HAL_GPIO_ReadPin(BRAKE_INP_PORT, BRAKE_INP_PIN);
 
-    if (pin_state == GPIO_PIN_SET) {
-      /* Lever pulled: contacts opened, pulled high */
-      high_count++;
-      low_count = 0;
-      if (high_count >= 3) {
+    if (pin_state == GPIO_PIN_RESET) {
+      /* Brake pressed: input grounded to 0V */
+      low_count++;
+      high_count = 0;
+      if (low_count >= 3) {
         if (brake_state == 0) {
           brake_state = 1;
           printf("[BRAKE] Pulled! (Regen DAC -> 2.5V)\r\n");
@@ -538,13 +614,13 @@ void BrakeMonitorTask(void *argument) {
           HAL_DAC_SetValue(&hdac, BRAKE_REGEN_DAC_CH, DAC_ALIGN_12B_R,
                            BRAKE_REGEN_DAC_VAL_PULLED);
         }
-        high_count = 3;
+        low_count = 3;
       }
     } else {
-      /* Lever released: contacts closed to ground */
-      low_count++;
-      high_count = 0;
-      if (low_count >= 3) {
+      /* Brake released: input pulled up to 3.3V */
+      high_count++;
+      low_count = 0;
+      if (high_count >= 3) {
         if (brake_state == 1) {
           brake_state = 0;
           printf("[BRAKE] Released (Regen DAC -> 0.8V)\r\n");
@@ -553,7 +629,7 @@ void BrakeMonitorTask(void *argument) {
           HAL_DAC_SetValue(&hdac, BRAKE_REGEN_DAC_CH, DAC_ALIGN_12B_R,
                            BRAKE_REGEN_DAC_VAL_RELEASED);
         }
-        low_count = 3;
+        high_count = 3;
       }
     }
 

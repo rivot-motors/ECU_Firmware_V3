@@ -10,6 +10,7 @@
  */
 
 #include "ecu_uart.h"
+#include "ecu_can.h"
 #include "cmsis_os2.h"
 #include "ecu_config.h" /* For CONTACTOR_TEST_MODE */
 #include <stdio.h>
@@ -254,11 +255,14 @@ void parse_vcu_frame(uint8_t *buf, uint16_t len) {
               if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan2) > 0) {
                 HAL_CAN_AddTxMessage(&hcan2, &TxHeader, TxData, &TxMailbox);
               } else {
+                HAL_CAN_AbortTxRequest(&hcan2, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
                 static uint32_t last_can_err = 0;
                 if (HAL_GetTick() - last_can_err > 2000) {
 #ifndef CONTACTOR_TEST_MODE
-                  printf("\r\n[CAN ERROR] TX Mailbox Full! Dropping frame. ESR=0x%08lX MSR=0x%08lX TSR=0x%08lX\r\n", 
-                         hcan2.Instance->ESR, hcan2.Instance->MSR, hcan2.Instance->TSR);
+                  if (trakmate_logs_enabled) {
+                    printf("\r\n[CAN ERROR] TX Mailbox Full! Dropping frame. ESR=0x%08lX MSR=0x%08lX TSR=0x%08lX\r\n", 
+                           hcan2.Instance->ESR, hcan2.Instance->MSR, hcan2.Instance->TSR);
+                  }
 #endif
                   last_can_err = HAL_GetTick();
                 }
