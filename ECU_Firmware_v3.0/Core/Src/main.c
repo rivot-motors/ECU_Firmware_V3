@@ -421,11 +421,11 @@ int main(void) {
   printf("[SYS] USART3 (VCU Comms) Initialized\r\n");
   printf("[SYS] IWDG Watchdog Initialized\r\n");
 
-  /* Start CAN1 and CAN2 FIRST so the hardware diagnostic can accurately check
-   * whether CAN left Init Mode. Previously this ran after diagnostics,
-   * meaning INAK was always 1 (false FAIL). */
-  hcan1.Instance->MCR |= CAN_MCR_ABOM;
-  hcan2.Instance->MCR |= CAN_MCR_ABOM;
+  /* FIX P2-D: AutoBusOff is now set to ENABLE in MX_CAN1_Init / MX_CAN2_Init
+   * via the HAL Init struct, so HAL_CAN_Init() correctly writes the ABOM bit.
+   * The direct MCR writes below are no longer needed and have been removed.
+   * This keeps the HAL struct and hardware register in sync, so ECU_CAN_Restart()
+   * (which re-calls HAL_CAN_Init) will also re-enable ABOM consistently. */
 
   CAN_FilterTypeDef sFilterConfig = {0};
   sFilterConfig.FilterBank = 14;
@@ -536,11 +536,11 @@ int main(void) {
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
   MX_FREERTOS_Init();
-  /* Initialize printf mutex AFTER RTOS is initialized so xSemaphoreCreateMutexStatic
-   * can run. Without this call _printf_mutex stays NULL and _write() in syscalls.c
-   * skips all mutex protection, allowing concurrent HAL_UART_Transmit calls from
-   * multiple tasks the moment the 12V switched rail powers on. */
-  printf_mutex_init();
+  /* printf_mutex_init() is already called inside MX_FREERTOS_Init() as the
+   * very first operation (freertos.c:79), before any queue or task is created.
+   * FIX P2-B: removed duplicate call that was here — calling it twice could
+   * overwrite the mutex handle, leaving printf unprotected under some RTOS
+   * heap implementations. */
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -626,7 +626,7 @@ static void MX_CAN1_Init(void) {
   hcan1.Init.TimeSeg1 = CAN_BS1_13TQ;
   hcan1.Init.TimeSeg2 = CAN_BS2_4TQ;
   hcan1.Init.TimeTriggeredMode = DISABLE;
-  hcan1.Init.AutoBusOff = DISABLE;
+  hcan1.Init.AutoBusOff = ENABLE;  /* FIX P2-D: set in HAL struct so ECU_CAN_Restart() keeps ABOM enabled */
   hcan1.Init.AutoWakeUp = DISABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
@@ -673,7 +673,7 @@ static void MX_CAN2_Init(void) {
   hcan2.Init.TimeSeg1 = CAN_BS1_13TQ;
   hcan2.Init.TimeSeg2 = CAN_BS2_4TQ;
   hcan2.Init.TimeTriggeredMode = DISABLE;
-  hcan2.Init.AutoBusOff = DISABLE;
+  hcan2.Init.AutoBusOff = ENABLE;  /* FIX P2-D: set in HAL struct so ECU_CAN_Restart() keeps ABOM enabled */
   hcan2.Init.AutoWakeUp = DISABLE;
   hcan2.Init.AutoRetransmission = DISABLE;
   hcan2.Init.ReceiveFifoLocked = DISABLE;

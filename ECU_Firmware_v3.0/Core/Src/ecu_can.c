@@ -18,7 +18,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-
 extern CAN_HandleTypeDef hcan2;
 extern osMessageQueueId_t canRxQueue;
 extern osMessageQueueId_t actuatorCommandQueue;
@@ -236,11 +235,13 @@ void CanHealthMonitorTask(void *argument) {
     if (condition_physical && !can1_is_running) {
       printf("[CHARGER] Gun Plugged In! Waking up CAN1...\r\n");
       can1_is_running = 1;
+      gun_physically_connected = 1; /* FIX P1-A: enable BMS->Charger Route 2 */
       HAL_CAN_Start(&hcan1);
       HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
     } else if (!condition_physical && can1_is_running) {
       printf("[CHARGER] Gun Unplugged! Shutting down CAN1 safely...\r\n");
       can1_is_running = 0;
+      gun_physically_connected = 0; /* FIX P1-A: block BMS->Charger Route 2 immediately */
       HAL_CAN_Stop(&hcan1);
       last_charger_msg_time = 0; /*Invalidate stale heartbeat timestamp*/
     }
@@ -346,7 +347,16 @@ void CanHealthMonitorTask(void *argument) {
           printf("\r\n[FAULT] CONTACTOR FAILED TO CLOSE! Power is NOT "
                  "flowing!\r\n");
           printf("[FAULT] Check coil wiring, 12V supply, or contactor "
-                 "health.\r\n\r\n");
+                 "health.\r\n");
+          /* FIX P1-B: de-energize the contactor command to reach a safe state.
+           * We commanded ON but current is not flowing — coil or wiring fault.
+           * Drive PB5 LOW and clear virtual state so the system can retry
+           * after a gun re-plug cycle. */
+          HAL_GPIO_WritePin(HV_CONTACTOR_GPIO_Port, HV_CONTACTOR_Pin,
+                            GPIO_PIN_RESET);
+          virtual_contactor_closed = false;
+          contactor_last_open_time = HAL_GetTick();
+          printf("[FAULT] HV_CONTACTOR output forced LOW for safety.\r\n\r\n");
           has_alerted_fail_close = true;
         }
       } else {
@@ -398,10 +408,13 @@ void CanHealthMonitorTask(void *argument) {
           has_alerted_welding = true;
         }
       } else {
-        /* Contacts confirmed OPEN, reset alert if state recovered */
-        if (has_alerted_welding) {
-          has_alerted_welding = false;
-        }
+        /* FIX P1-C: DO NOT clear has_alerted_welding here.
+         * A welded-contact fault is a latched safety condition — it must
+         * NOT self-clear because a transient PB3 bounce after the weld event
+         * could otherwise re-enable charging on physically fused contacts.
+         * has_alerted_welding is intentionally kept true for the full boot
+         * cycle. Only a full MCU power cycle (rider takes vehicle for service)
+         * should clear this flag. */
       }
     }
 
@@ -482,18 +495,20 @@ void CanToUartBridgeTask(void *argument) {
        * we must inject it into CAN2 so the BMS knows the charger is
        * connected.
        */
-      if (msg.bus == 1 && can_id == 0x18FF50E5 && msg.header.DLC == 8) {
-
+      if ((msg.bus == 1 || msg.bus == 2) && can_id == 0x18FF50E5 &&
+          msg.header.DLC == 8) {
         /* UPDATE OUR SAFETY TIMESTAMP */
         last_charger_msg_time = HAL_GetTick();
-
+        /* Always update live charger telemetry on every frame */
+        uint16_t out_volt_raw = ((uint16_t)msg.data[0] << 8) | msg.data[1];
+        uint16_t out_curr_raw = ((uint16_t)msg.data[2] << 8) | msg.data[3];
+        rideos_telemetry.charger_voltage = (float)out_volt_raw * 0.1f;
+        rideos_telemetry.charger_current = (float)out_curr_raw * 0.1f;
         /* Rate limit the print to once every 2 seconds to avoid flooding */
         static uint32_t last_print_chg = 0;
         if (HAL_GetTick() - last_print_chg > 2000) {
-          uint16_t out_volt_raw = (msg.data[0] << 8) | msg.data[1];
-          uint16_t out_curr_raw = (msg.data[2] << 8) | msg.data[3];
-          float out_voltage = out_volt_raw * 0.1f;
-          float out_current = out_curr_raw * 0.1f;
+          float out_voltage = rideos_telemetry.charger_voltage;
+          float out_current = rideos_telemetry.charger_current;
           uint8_t status_flags = msg.data[4];
 
           if (status_flags == 0x00) {
@@ -683,7 +698,6 @@ void CanToUartBridgeTask(void *argument) {
       /* 3.2: REAL-TIME LINE VOLTAGE & LINE CURRENT */
       else if (msg.bus == 2 && can_id == 0x10FA07A8 && msg.header.DLC == 8) {
         last_mc_msg_time = HAL_GetTick();
-        
 
         /* Little-Endian 16-bit: Byte 0 is LSB, Byte 1 is MSB */
         uint16_t raw_volt = (uint16_t)((msg.data[1] << 8) | msg.data[0]);
@@ -728,7 +742,8 @@ void CanToUartBridgeTask(void *argument) {
         rideos_telemetry.motor_temp_c = mc_motor_temp;
         rideos_telemetry.controller_mos_temp_c = mc_mosfet_temp;
         rideos_telemetry.controller_errors = msg.data[3];
-
+        /* Byte 2 is throttle or drive command */
+        rideos_telemetry.mc_throttle_percent = msg.data[2];
         /* Rate limit serial log to once every 2 seconds */
         static uint32_t last_print_status = 0;
         if (trakmate_logs_enabled &&
@@ -745,7 +760,6 @@ void CanToUartBridgeTask(void *argument) {
           last_print_status = HAL_GetTick();
         }
       }
-      
 
       /* =========================================================
        * ROUTE 4: DALY SMART BMS -> ECU (CAN2)
@@ -836,6 +850,8 @@ void CanToUartBridgeTask(void *argument) {
         uint8_t cell_tmin = msg.data[3];
 
         rideos_telemetry.bms_mos_temp_c = daly_temp_max_c;
+        rideos_telemetry.bms_temp_min_c = daly_temp_min_c;
+        rideos_telemetry.cell_data_valid = 1;
 
         static uint32_t last_print_daly92 = 0;
         if (trakmate_logs_enabled &&
@@ -867,6 +883,16 @@ void CanToUartBridgeTask(void *argument) {
         rideos_telemetry.bms_dischg_mos = daly_dischg_mos_state;
         rideos_telemetry.remaining_capacity_ah =
             (float)daly_remain_capacity_mah / 1000.0f;
+
+        /* SOH Calculation based on cell cycle life degradation (1500 cycles to
+         * 80% SOH) */
+        float degradation = (float)cycles * 0.0133f;
+        float soh = 100.0f - degradation;
+        if (soh < 0.0f)
+          soh = 0.0f;
+        if (soh > 100.0f)
+          soh = 100.0f;
+        rideos_telemetry.battery_soh_percent = (uint8_t)soh;
 
         static uint32_t last_print_daly93 = 0;
         if (trakmate_logs_enabled &&
