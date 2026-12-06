@@ -30,6 +30,14 @@ extern volatile uint16_t tx_byte_head;
 extern volatile uint16_t tx_byte_tail;
 extern void kick_tx(void);
 
+/* --- USART3 Diagnostic Counters --- */
+volatile uint32_t uart3_err_count = 0;
+volatile uint32_t uart3_last_err_code = 0;
+volatile uint8_t uart3_err_pending = 0;
+volatile uint32_t uart3_dma_rearm_fail = 0;
+volatile uint32_t uart3_rx_drop_count = 0;
+volatile uint32_t uart3_dma_full_count = 0;
+
 /* ========================================================================= */
 /* VCU PACKET BUILDER                                                        */
 /* ========================================================================= */
@@ -267,6 +275,9 @@ void parse_vcu_frame(uint8_t *buf, uint16_t len) {
                   last_can_err = HAL_GetTick();
                 }
               }
+            } else {
+              printf("[UART3] Task 0x03 invalid CAN payload len=%u\r\n",
+                     (unsigned)data_payload_len);
             }
           } else {
             /* Regular Control Command */
@@ -276,9 +287,16 @@ void parse_vcu_frame(uint8_t *buf, uint16_t len) {
             memset(cmd.data, 0, 8);
             uint16_t copy_len = (data_payload_len > 8) ? 8 : data_payload_len;
             for (int j = 0; j < copy_len; j++) cmd.data[j] = frame[7 + j];
-            osMessageQueuePut(vcuCommandQueue, &cmd, 0, 0);
+            printf("[UART3 FRAME] St=0x%02X Task=0x%02X Len=%u Pay=[%02X %02X %02X %02X]\r\n",
+                   cmd.state, cmd.type, (unsigned)data_payload_len,
+                   cmd.data[0], cmd.data[1], cmd.data[2], cmd.data[3]);
+            if (osMessageQueuePut(vcuCommandQueue, &cmd, 0, 0) != osOK) {
+              printf("[UART3 ERROR] vcuCommandQueue FULL! Dropped Task=0x%02X\r\n",
+                     cmd.type);
+            }
           }
 
+          state = 0;
         } else {
           /* ---- CRC FAILED: scan buffered frame bytes for next sync ---- */
           static uint32_t last_crc_err = 0;
@@ -292,21 +310,29 @@ void parse_vcu_frame(uint8_t *buf, uint16_t len) {
                    frame[7], frame[8], frame[9], frame[10]);
             last_crc_err = HAL_GetTick();
           }
-          /* Scan the collected frame from byte 1 onwards for 0xFF 0xAA 0x55
-           * so we don't have to wait for the next DMA burst to re-sync */
+          /* Scan collected bytes from index 1 onwards for 0xFF 0xAA 0x55 and
+           * preserve any partial header bytes that already arrived after sync. */
           state = 0;
-          for (uint16_t s = 1; s < expected_len - 2; s++) {
-            if (frame[s] == 0xFF && frame[s+1] == 0xAA && frame[s+2] == 0x55) {
-              /* Found embedded sync — replay from here */
-              frame[0] = 0xFF; frame[1] = 0xAA; frame[2] = 0x55;
-              f_idx = 3;
-              state = 3;
+          f_idx = 0;
+          for (uint16_t s = 1; s + 2 < expected_len; s++) {
+            if (frame[s] == 0xFF && frame[s + 1] == 0xAA &&
+                frame[s + 2] == 0x55) {
+              uint16_t rem = expected_len - s;
+              if (rem < 7) {
+                memmove(frame, &frame[s], rem);
+                f_idx = rem;
+                state = 3;
+              } else {
+                static uint8_t replay_buf[128];
+                if (rem <= sizeof(replay_buf)) {
+                  memcpy(replay_buf, &frame[s], rem);
+                  parse_vcu_frame(replay_buf, rem);
+                }
+              }
               break;
             }
           }
         }
-        /* Reset for next frame only if we are not mid-resync */
-        if (state == 4) state = 0;
       }
       break;
 
@@ -332,6 +358,16 @@ void UartRxTask(void *argument) {
   for (;;) {
     // 1. Wait indefinitely for DMA to push a buffer of raw bytes into the queue
     if (osMessageQueueGet(uartRxQueue, &frame, NULL, osWaitForever) == osOK) {
+      printf("[UART3 RAW len=%u]:", (unsigned)frame.length);
+      uint16_t dump_len = (frame.length > 24U) ? 24U : frame.length;
+      for (uint16_t k = 0; k < dump_len; k++) {
+        printf(" %02X", frame.data[k]);
+      }
+      if (frame.length > dump_len) {
+        printf(" ...");
+      }
+      printf("\r\n");
+
       // 2. Feed the bytes into the parser state machine
       parse_vcu_frame(frame.data, frame.length);
     }

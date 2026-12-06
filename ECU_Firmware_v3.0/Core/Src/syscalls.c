@@ -32,9 +32,10 @@
 
 /*Includes for FreeRTOS printf mutex*/
 #include "FreeRTOS.h"
+#include "main.h"
 #include "semphr.h"
 #include "task.h"
-#include "main.h"
+
 
 extern UART_HandleTypeDef huart2;
 
@@ -93,7 +94,7 @@ int _write(int file, char *ptr, int len) {
     xSemaphoreTake(_printf_mutex, portMAX_DELAY);
   }
 
-  HAL_UART_Transmit(&huart2, (uint8_t *)ptr, len, HAL_MAX_DELAY);
+  HAL_UART_Transmit(&huart2, (uint8_t *)ptr, len, 1000);
 
   if (scheduler_running && _printf_mutex != NULL && !in_isr) {
     xSemaphoreGive(_printf_mutex);
@@ -101,7 +102,8 @@ int _write(int file, char *ptr, int len) {
   return len;
 }
 
-int _close(int file) {
+int _close(int file)
+ {
   (void)file;
   return -1;
 }

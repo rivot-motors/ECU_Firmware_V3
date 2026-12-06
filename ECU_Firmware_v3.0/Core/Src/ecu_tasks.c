@@ -1,4 +1,4 @@
-﻿/**
+/**
  ******************************************************************************
  * @file    ecu_tasks.c
  * @brief   Vehicle Application & Telemetry RTOS Tasks
@@ -74,8 +74,14 @@ void VcuCommandDispatcherTask(void *argument) {
   for (;;) {
     // 1. Wait indefinitely for a parsed command from the UART parser
     if (osMessageQueueGet(vcuCommandQueue, &cmd, NULL, osWaitForever) == osOK) {
+      printf("[VCU RX] state=0x%02X task=0x%02X data=[%02X %02X %02X %02X]\r\n",
+             cmd.state, cmd.type, cmd.data[0], cmd.data[1], cmd.data[2],
+             cmd.data[3]);
+
       // 2. We only process Write/Set commands (State 0x01)
       if (cmd.state != 0x01) {
+        printf("[VCU SKIP] state=0x%02X != 0x01 (task=0x%02X)\r\n",
+               cmd.state, cmd.type);
         continue;
       }
 
@@ -113,8 +119,14 @@ void VcuCommandDispatcherTask(void *argument) {
             turn_signal_status = 4;
           }
           // Push to the Actuator queue
-          osMessageQueuePut(actuatorCommandQueue, &lockCmd, 0, 0);
+          if (osMessageQueuePut(actuatorCommandQueue, &lockCmd, 0, 0) != osOK) {
+            printf("[VCU ERROR] actuatorCommandQueue FULL! Dropped handle cmd\r\n");
+          }
           handle_lock_state = requested_state;
+        } else {
+          printf("[VCU SKIP] Handle Lock already %s (req=%u)\r\n",
+                 (handle_lock_state == 0) ? "LOCK" : "UNLOCK",
+                 (unsigned)requested_state);
         }
       } break;
 
@@ -131,9 +143,16 @@ void VcuCommandDispatcherTask(void *argument) {
             if (osMessageQueuePut(actuatorCommandQueue, &seatCmd, 0, 0) ==
                 osOK) {
               seat_lock_state = 1;
+            } else {
+              printf("[VCU ERROR] actuatorCommandQueue FULL! Dropped seat cmd\r\n");
             }
             last_seat_pop_time = HAL_GetTick();
+          } else {
+            printf("[VCU SKIP] Seat Unlock debounced (<2s)\r\n");
           }
+        } else {
+          printf("[VCU SKIP] Seat Unlock data[0]=0x%02X != 0x01\r\n",
+                 cmd.data[0]);
         }
       } break;
 
@@ -141,24 +160,32 @@ void VcuCommandDispatcherTask(void *argument) {
         // Edge detection: Only trigger if the state actually changes
         if (cmd.data[0] != led_w1_state) {
           if (cmd.data[0] == 0x01) {
-            printf("[VCU] Vehicle Ignition ON (12V Switched Rail Active)\r\n");
+            printf("[VCU] Vehicle Ignition ON -> setting PB15 HIGH...\r\n");
             HAL_GPIO_WritePin(VEHICLE_IGNITION_PORT, VEHICLE_IGNITION,
                               GPIO_PIN_SET);
             led_w1_state = 1;
+            printf("[VCU] PB15=HIGH SET OK (12V Switched Rail Active) Heap=%u\r\n",
+                   (unsigned)xPortGetFreeHeapSize());
           } else {
-            printf("[VCU] Vehicle Ignition OFF (12V Switched Rail Cut)\r\n");
+            printf("[VCU] Vehicle Ignition OFF -> setting PB15 LOW...\r\n");
             HAL_GPIO_WritePin(VEHICLE_IGNITION_PORT, VEHICLE_IGNITION,
                               GPIO_PIN_RESET);
             led_w1_state = 0;
+            printf("[VCU] PB15=LOW SET OK (12V Switched Rail Cut)\r\n");
 
             /* Snapshot current trip as last_trip_km and reset current trip */
             rideos_telemetry.last_trip_km = rideos_telemetry.trip_km;
             rideos_telemetry.trip_km = 0.0f;
           }
+        } else {
+          printf("[VCU SKIP] Ignition/PB15 already %u (data[0]=0x%02X)\r\n",
+                 (unsigned)led_w1_state, cmd.data[0]);
         }
         break;
 
       default:
+        printf("[VCU SKIP] Unknown Task=0x%02X (state=0x%02X data0=0x%02X)\r\n",
+               cmd.type, cmd.state, cmd.data[0]);
         break;
       }
     }
@@ -216,29 +243,28 @@ extern IWDG_HandleTypeDef hiwdg;
 void TelemetryHeartbeatTask(void *argument) {
   osDelay(20);
   printf("[TASK] Telemetry Heartbeat & TrakMate Gateway Started\r\n");
-  uint8_t tick_count_100ms = 0;
+  uint8_t tick_count_20ms = 0;
 
   for (;;) {
-    /* 1. Run Telemetry Math every 100ms (Coulomb counting, trip, range, power
-     * states) */
-    ECU_Telemetry_Update(100);
-
-    /* 2. Broadcast Method B frames (0x100 - 0x10A) to TrakMate over CAN2 */
+    /* 1. Broadcast phase-staggered telemetry slot (runs every 20ms) */
     ECU_Telemetry_BroadcastToTrakmate();
 
-    /* 3. Every 1000ms (10 x 100ms): Send VCU UART Heartbeat & Refresh Watchdog
-     */
-    tick_count_100ms++;
-    if (tick_count_100ms >= 10) {
-      send_heartbeat_to_vcu(turn_signal_status_1);
+    tick_count_20ms++;
 
-      /* Pet the Watchdog (IWDG) every 1000ms.
-       * If this task stops running, the MCU will reset in 3 seconds. */
-      HAL_IWDG_Refresh(&hiwdg);
-      tick_count_100ms = 0;
+    /* 2. Run Telemetry Math every 100ms (5 x 20ms = 100ms) */
+    if ((tick_count_20ms % 5) == 0) {
+      ECU_Telemetry_Update(100);
     }
 
-    osDelay(100);
+    /* 3. Every 1000ms (50 x 20ms = 1000ms): Send VCU UART Heartbeat & Refresh
+     * Watchdog */
+    if (tick_count_20ms >= 50) {
+      send_heartbeat_to_vcu(turn_signal_status_1);
+      HAL_IWDG_Refresh(&hiwdg);
+      tick_count_20ms = 0;
+    }
+
+    osDelay(20); /* 20 ms task period mathces the 5-slot staggering engine*/
   }
 }
 
@@ -260,7 +286,8 @@ void VehicleLightingTask(void *argument) {
   uint32_t blink_timer = 0;
   uint8_t blink_state = 0;
   // uint32_t cycle_count = 0;
-  /* left_prev / right_prev replaced by static debounce counters (left_db/right_db) inside the loop */
+  /* left_prev / right_prev replaced by static debounce counters
+   * (left_db/right_db) inside the loop */
 
   uint8_t pc8_prev = HAL_GPIO_ReadPin(HIGH_BEAM_PORT, HIGH_BEAM_PIN);
   uint8_t pc8_press_count = 0;
@@ -277,22 +304,27 @@ void VehicleLightingTask(void *argument) {
         HAL_GPIO_ReadPin(OFF_INDICATOR_INP_PORT, OFF_INDICATOR_INP);
     uint8_t haz_inp = HAL_GPIO_ReadPin(HAZARD_INP_PORT, HAZARDAS);
     uint8_t pc8 = HAL_GPIO_ReadPin(HIGH_BEAM_PORT, HIGH_BEAM_PIN);
-    /* PB2 (OFF/Cancel) software debounce: 3 consecutive 10ms samples (30ms stable filter).
-     * Prevents 12V inrush EMI on the wiring harness from generating a false
-     * [GPIO] Indicator Switch Canceled event every time the vehicle unlocks. */
-    static uint8_t off_low_count  = 0;
+    /* PB2 (OFF/Cancel) software debounce: 3 consecutive 10ms samples (30ms
+     * stable filter). Prevents 12V inrush EMI on the wiring harness from
+     * generating a false [GPIO] Indicator Switch Canceled event every time the
+     * vehicle unlocks. */
+    static uint8_t off_low_count = 0;
     static uint8_t off_high_count = 0;
-    static uint8_t off_debounced  = GPIO_PIN_SET; /* SET = Released */
+    static uint8_t off_debounced = GPIO_PIN_SET; /* SET = Released */
     if (off_inp == GPIO_PIN_RESET) {
-      if (off_low_count  < 3) off_low_count++;
+      if (off_low_count < 3)
+        off_low_count++;
       off_high_count = 0;
     } else {
-      if (off_high_count < 3) off_high_count++;
+      if (off_high_count < 3)
+        off_high_count++;
       off_low_count = 0;
     }
     uint8_t off_prev_stable = off_debounced;
-    if (off_low_count  >= 3) off_debounced = GPIO_PIN_RESET;
-    if (off_high_count >= 3) off_debounced = GPIO_PIN_SET;
+    if (off_low_count >= 3)
+      off_debounced = GPIO_PIN_RESET;
+    if (off_high_count >= 3)
+      off_debounced = GPIO_PIN_SET;
 
     osMutexAcquire(State_Mutex01Handle, osWaitForever);
     if (off_debounced == GPIO_PIN_RESET && off_prev_stable == GPIO_PIN_SET) {
@@ -304,17 +336,21 @@ void VehicleLightingTask(void *argument) {
       }
     }
 
-    /* Hazard switch software debounce: 5 consecutive 10ms samples (50ms stable filter)
-     * Rejects mechanical contact bounce and EMI spikes from 12V lamps / wiring harness. */
+    /* Hazard switch software debounce: 5 consecutive 10ms samples (50ms stable
+     * filter) Rejects mechanical contact bounce and EMI spikes from 12V lamps /
+     * wiring harness. */
     static uint8_t haz_low_count = 0;
     static uint8_t haz_high_count = 0;
-    static uint8_t haz_debounced_state = GPIO_PIN_SET; /* SET = Released / OFF */
+    static uint8_t haz_debounced_state =
+        GPIO_PIN_SET; /* SET = Released / OFF */
 
     if (haz_inp == GPIO_PIN_RESET) {
-      if (haz_low_count < 5) haz_low_count++;
+      if (haz_low_count < 5)
+        haz_low_count++;
       haz_high_count = 0;
     } else {
-      if (haz_high_count < 5) haz_high_count++;
+      if (haz_high_count < 5)
+        haz_high_count++;
       haz_low_count = 0;
     }
 
@@ -333,31 +369,40 @@ void VehicleLightingTask(void *argument) {
       }
     }
 
-    /* PC0 (Left) / PB1 (Right) indicator inputs — 3-sample integrator debounce (30ms).
-     * Wiring harness picks up EMI from 12V lamp switching; raw edge-detect would
-     * misfire when the switched rail powers on. */
-    static uint8_t left_low_cnt = 0,  left_high_cnt = 0,  left_db  = GPIO_PIN_SET;
-    static uint8_t right_low_cnt = 0, right_high_cnt = 0, right_db = GPIO_PIN_SET;
+    /* PC0 (Left) / PB1 (Right) indicator inputs — 3-sample integrator debounce
+     * (30ms). Wiring harness picks up EMI from 12V lamp switching; raw
+     * edge-detect would misfire when the switched rail powers on. */
+    static uint8_t left_low_cnt = 0, left_high_cnt = 0, left_db = GPIO_PIN_SET;
+    static uint8_t right_low_cnt = 0, right_high_cnt = 0,
+                   right_db = GPIO_PIN_SET;
     if (left_inp == GPIO_PIN_RESET) {
-      if (left_low_cnt  < 3) left_low_cnt++;
+      if (left_low_cnt < 3)
+        left_low_cnt++;
       left_high_cnt = 0;
     } else {
-      if (left_high_cnt < 3) left_high_cnt++;
+      if (left_high_cnt < 3)
+        left_high_cnt++;
       left_low_cnt = 0;
     }
     if (right_inp == GPIO_PIN_RESET) {
-      if (right_low_cnt  < 3) right_low_cnt++;
+      if (right_low_cnt < 3)
+        right_low_cnt++;
       right_high_cnt = 0;
     } else {
-      if (right_high_cnt < 3) right_high_cnt++;
+      if (right_high_cnt < 3)
+        right_high_cnt++;
       right_low_cnt = 0;
     }
-    uint8_t left_prev_stable  = left_db;
+    uint8_t left_prev_stable = left_db;
     uint8_t right_prev_stable = right_db;
-    if (left_low_cnt   >= 3) left_db  = GPIO_PIN_RESET;
-    if (left_high_cnt  >= 3) left_db  = GPIO_PIN_SET;
-    if (right_low_cnt  >= 3) right_db = GPIO_PIN_RESET;
-    if (right_high_cnt >= 3) right_db = GPIO_PIN_SET;
+    if (left_low_cnt >= 3)
+      left_db = GPIO_PIN_RESET;
+    if (left_high_cnt >= 3)
+      left_db = GPIO_PIN_SET;
+    if (right_low_cnt >= 3)
+      right_db = GPIO_PIN_RESET;
+    if (right_high_cnt >= 3)
+      right_db = GPIO_PIN_SET;
 
     if (turn_signal_status != 3 && turn_signal_status != 4) {
       if (left_db == GPIO_PIN_RESET && left_prev_stable == GPIO_PIN_SET) {
@@ -593,7 +638,8 @@ void BrakeMonitorTask(void *argument) {
   uint8_t brake_state = 0; /* 0 = Released, 1 = Pulled */
   uint8_t high_count = 0, low_count = 0;
 
-  /* Initialize outputs to released state (3.3V at rest -> 0.8V DAC, Tail Lamp OFF) */
+  /* Initialize outputs to released state (3.3V at rest -> 0.8V DAC, Tail Lamp
+   * OFF) */
   HAL_GPIO_WritePin(TAIL_LAMP_SIG_OP_PORT, TAIL_LAMP_SIG_OP, GPIO_PIN_RESET);
   HAL_DAC_SetValue(&hdac, BRAKE_REGEN_DAC_CH, DAC_ALIGN_12B_R,
                    BRAKE_REGEN_DAC_VAL_RELEASED);
@@ -608,6 +654,7 @@ void BrakeMonitorTask(void *argument) {
       if (low_count >= 3) {
         if (brake_state == 0) {
           brake_state = 1;
+          rideos_telemetry.brake_active = 1;
           printf("[BRAKE] Pulled! (Regen DAC -> 2.5V)\r\n");
           HAL_GPIO_WritePin(TAIL_LAMP_SIG_OP_PORT, TAIL_LAMP_SIG_OP,
                             GPIO_PIN_SET);
@@ -623,6 +670,7 @@ void BrakeMonitorTask(void *argument) {
       if (high_count >= 3) {
         if (brake_state == 1) {
           brake_state = 0;
+          rideos_telemetry.brake_active = 0;
           printf("[BRAKE] Released (Regen DAC -> 0.8V)\r\n");
           HAL_GPIO_WritePin(TAIL_LAMP_SIG_OP_PORT, TAIL_LAMP_SIG_OP,
                             GPIO_PIN_RESET);

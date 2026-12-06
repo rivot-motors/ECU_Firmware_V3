@@ -62,6 +62,10 @@ void CAN2_RX0_IRQHandler(void);
 void DMA1_Stream1_IRQHandler(void);
 void USART3_IRQHandler(void);
 void USART2_IRQHandler(void);
+void ECU_DebugPutStr(const char *s);
+void ECU_DebugPutHex32(uint32_t val);
+void ECU_DebugPutDec(uint32_t val);
+void ECU_AssertFailed(const char *file, int line);
 /* USER CODE END EFP */
 
 #ifdef __cplusplus

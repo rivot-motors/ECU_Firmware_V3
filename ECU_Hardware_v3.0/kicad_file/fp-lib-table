@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "DMP") (type "KiCad") (uri "${KIPRJMOD}/DMP.pretty") (options "") (descr ""))
+)

@@ -6,7 +6,7 @@
  *                   This file contains the common defines of the application.
  ******************************************************************************
  * @attention
- *
+
  * Copyright (c) 2026 STMicroelectronics.
  * All rights reserved.
  *
@@ -78,6 +78,10 @@ void MX_FREERTOS_Init(void);
 #define TAIL_LAMP_GPIO_Port GPIOA
 #define RIGHT_IND_SW_Pin GPIO_PIN_1
 #define RIGHT_IND_SW_GPIO_Port GPIOB
+/* NOTE FOR NEXT PCB REVISION:
+ * OFF_INDICATOR_INP is currently on PB2 (BOOT1 pin), which conflicts with
+ * USB-to-TTL UART bootloader flashing when high. In the next PCB spin, this
+ * input will move to PA7 (MCU Pin 23, GPIOA). Do not change pin mapping now. */
 #define OFF_INDICATOR_INP_Pin GPIO_PIN_2
 #define OFF_INDICATOR_INP_GPIO_Port GPIOB
 #define VCU_PWR_Pin GPIO_PIN_14

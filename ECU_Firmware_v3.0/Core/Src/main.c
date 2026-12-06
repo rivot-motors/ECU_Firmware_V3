@@ -1,4 +1,4 @@
-﻿/* USER CODE BEGIN Header */
+/* USER CODE BEGIN Header */
 /**
  ******************************************************************************
  * @file           : main.c
@@ -21,6 +21,7 @@
 #include "ecu_telemetry.h"
 #include "ecu_types.h"
 #include "ecu_uart.h"
+#include "stm32f4xx_it.h"
 #include "task.h"
 #include <stdio.h>
 #include <string.h>
@@ -61,7 +62,7 @@ DMA_HandleTypeDef hdma_usart3_rx;
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
     .name = "defaultTask",
-    .stack_size = 256 * 4,
+    .stack_size = 512 * 4,
     .priority = (osPriority_t)osPriorityNormal,
 };
 /* Definitions for State_Mutex01 */
@@ -145,6 +146,19 @@ static void Run_Hardware_Diagnostics(void) {
   printf("\r\n--- HARDWARE SELF-TEST BEGIN ---"
          "-\r\n");
 
+  printf("[RESET] RCC->CSR=0x%08lX [%s%s%s%s%s%s%s]\r\n", rcc_csr,
+         (rcc_csr & RCC_CSR_IWDGRSTF) ? "IWDG " : "",
+         (rcc_csr & RCC_CSR_WWDGRSTF) ? "WWDG " : "",
+         (rcc_csr & RCC_CSR_SFTRSTF) ? "SFT " : "",
+         (rcc_csr & RCC_CSR_BORRSTF) ? "BOR " : "",
+         (rcc_csr & RCC_CSR_PORRSTF) ? "POR " : "",
+         (rcc_csr & RCC_CSR_PINRSTF) ? "PIN " : "",
+         (rcc_csr & RCC_CSR_LPWRRSTF) ? "LPWR " : "");
+
+  if (rcc_csr & RCC_CSR_BORRSTF) {
+    printf("[RESET] *** BROWN-OUT DETECTED *** Supply voltage dropped!\r\n");
+    warn_count++;
+  }
   if (rcc_csr & RCC_CSR_IWDGRSTF) {
     printf("[RESET] *** WATCHDOG TIMEOUT *** A FreeRTOS task stopped running "
            "or took too long!\r\n");
@@ -154,15 +168,11 @@ static void Run_Hardware_Diagnostics(void) {
     warn_count++;
   } else if (rcc_csr & RCC_CSR_SFTRSTF) {
     printf("[RESET] Cause: Software Reset (HAL_NVIC_SystemReset called)\r\n");
-  } else if (rcc_csr & RCC_CSR_PINRSTF) {
-    printf("[RESET] Cause: Pin Reset (NRST button or external reset)\r\n");
-  } else if (rcc_csr & RCC_CSR_BORRSTF) {
-    printf("[RESET] Cause: Brown-Out Reset (supply voltage dropped below "
-           "threshold!)\r\n");
-    warn_count++;
   } else if (rcc_csr & RCC_CSR_PORRSTF) {
     printf("[RESET] Cause: Power-On Reset (normal cold boot)\r\n");
-  } else {
+  } else if (rcc_csr & RCC_CSR_PINRSTF) {
+    printf("[RESET] Cause: Pin Reset (NRST button or external reset)\r\n");
+  } else if (!(rcc_csr & RCC_CSR_BORRSTF)) {
     printf("[RESET] Cause: Unknown\r\n");
   }
 
@@ -348,8 +358,8 @@ static void Run_Hardware_Diagnostics(void) {
    * armed.
    * =========================================================================
    */
-  printf("[DIAG] IWDG Watchdog : ARMED (Prescaler=32, Reload=3000, "
-         "Timeout~3s)\r\n");
+  printf("[DIAG] IWDG Watchdog : ARMED (Prescaler=128, Reload=2500, "
+         "Timeout~10s TEST)\r\n");
 
   /* =========================================================================
    * SUMMARY
@@ -402,6 +412,11 @@ int main(void) {
   MX_DAC_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* Enable MemManage, BusFault, and UsageFault exceptions so they report
+   * exact fault type & CFSR/BFAR registers instead of escalating silently. */
+  SCB->SHCSR |= (SCB_SHCSR_MEMFAULTENA_Msk | SCB_SHCSR_BUSFAULTENA_Msk |
+                 SCB_SHCSR_USGFAULTENA_Msk);
+
   /* Initialize USART2 for full duplex (PA2 TX, PA3 RX) */
   Custom_USART2_UART_Init();
 
@@ -488,7 +503,10 @@ int main(void) {
   HAL_IWDG_Refresh(&hiwdg);
 
   // Start DMA reception (same as V2 PCB)
-  HAL_UART_Receive_DMA(&huart3, rx_buf[current_dma_buffer], RX_SIZE);
+  if (HAL_UART_Receive_DMA(&huart3, rx_buf[current_dma_buffer], RX_SIZE) !=
+      HAL_OK) {
+    printf("[SYS ERROR] Initial UART3 DMA RX Start FAILED!\r\n");
+  }
   __HAL_UART_ENABLE_IT(&huart3, UART_IT_IDLE);
   printf("[SYS] UART3 DMA RX Started & IDLE IT Enabled\r\n");
 
@@ -740,8 +758,8 @@ static void MX_IWDG_Init(void) {
 
   /* USER CODE END IWDG_Init 1 */
   hiwdg.Instance = IWDG;
-  hiwdg.Init.Prescaler = IWDG_PRESCALER_32;
-  hiwdg.Init.Reload = 3000;
+  hiwdg.Init.Prescaler = IWDG_PRESCALER_128;
+  hiwdg.Init.Reload = 2500;
   if (HAL_IWDG_Init(&hiwdg) != HAL_OK) {
     Error_Handler();
   }
@@ -953,19 +971,21 @@ void Custom_USART2_UART_Init(void) {
 /* Error Recovery Callback */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
   if (huart->Instance == USART3) {
-    if (huart->ErrorCode &
-        (HAL_UART_ERROR_ORE | HAL_UART_ERROR_NE | HAL_UART_ERROR_FE)) {
-      __HAL_UART_CLEAR_OREFLAG(huart);
-      __HAL_UART_CLEAR_NEFLAG(huart);
-      __HAL_UART_CLEAR_FEFLAG(huart);
-      HAL_UART_Receive_DMA(huart, rx_buf[current_dma_buffer], RX_SIZE);
+    uint32_t err = huart->ErrorCode;
+    __HAL_UART_CLEAR_PEFLAG(huart);
+    __HAL_UART_CLEAR_FEFLAG(huart);
+    __HAL_UART_CLEAR_NEFLAG(huart);
+    __HAL_UART_CLEAR_OREFLAG(huart);
 
-      // Rate-limit the print to once every 5 seconds to prevent log flooding
-      static uint32_t last_err_print = 0;
-      if (HAL_GetTick() - last_err_print > 5000) {
-        printf("[UART3] Error Recovered (Noise/Overrun/Disconnect)\r\n");
-        last_err_print = HAL_GetTick();
-      }
+    uart3_last_err_code = err;
+    uart3_err_count++;
+    uart3_err_pending = 1;
+
+    /* Always attempt DMA re-arm (covers ORE/NE/FE/PE as well as DMA error).
+     * Never call printf() here inside priority-5 ISR — StartDefaultTask logs it. */
+    if (HAL_UART_Receive_DMA(huart, rx_buf[current_dma_buffer], RX_SIZE) !=
+        HAL_OK) {
+      uart3_dma_rearm_fail++;
     }
   }
 }
@@ -988,10 +1008,34 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {}
 /* USER CODE END Header_StartDefaultTask */
 void StartDefaultTask(void *argument) {
   /* USER CODE BEGIN 5 */
+  uint32_t last_err_log = 0;
+  uint32_t last_mon_log = 0;
   printf("[SYS] Serial CLI Active: Press 't' or 'T' to toggle TrakMate / CAN Telemetry logs\r\n\r\n");
 
   /* Infinite loop */
   for (;;) {
+    uint32_t now = HAL_GetTick();
+
+    if (uart3_err_pending && (now - last_err_log >= 1000U)) {
+      uart3_err_pending = 0;
+      printf("[UART3] Error Recovered (code=0x%08lX cnt=%lu rearm_fail=%lu drop=%lu full=%lu)\r\n",
+             uart3_last_err_code, uart3_err_count, uart3_dma_rearm_fail,
+             uart3_rx_drop_count, uart3_dma_full_count);
+      last_err_log = now;
+    }
+
+    if (now - last_mon_log >= 5000U) {
+      uint8_t pb14 = (uint8_t)HAL_GPIO_ReadPin(VCU_PWR_GPIO_Port, VCU_PWR_Pin);
+      uint8_t pb15 = (uint8_t)HAL_GPIO_ReadPin(VEHICLE_IGNITION_PORT, VEHICLE_IGNITION);
+      printf("[MON] t=%lus PB14=%u PB15=%u Lock=%u CAN1_ESR=0x%08lX CAN2_ESR=0x%08lX "
+             "U3Err=%lu Drop=%lu Full=%lu RearmFail=%lu Heap=%u\r\n",
+             now / 1000U, pb14, pb15, (unsigned)handle_lock_state,
+             hcan1.Instance->ESR, hcan2.Instance->ESR,
+             uart3_err_count, uart3_rx_drop_count, uart3_dma_full_count,
+             uart3_dma_rearm_fail, (unsigned)xPortGetFreeHeapSize());
+      last_mon_log = now;
+    }
+
     if (cli_rx_char != 0) {
       uint8_t ch = cli_rx_char;
       cli_rx_char = 0;
@@ -1025,9 +1069,9 @@ void StartDefaultTask(void *argument) {
  */
 void Error_Handler(void) {
   /* USER CODE BEGIN Error_Handler_Debug */
-  printf("\r\n[CRITICAL ERROR] Error_Handler() invoked! System halted.\r\n");
-  /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  ECU_DebugPutStr("\r\n[CRITICAL ERROR] Error_Handler() invoked! System halted.\r\n");
+  /* User can add his own implementation to report the HAL error return state */
   while (1) {
   }
   /* USER CODE END Error_Handler_Debug */
@@ -1042,9 +1086,14 @@ void Error_Handler(void) {
  */
 void assert_failed(uint8_t *file, uint32_t line) {
   /* USER CODE BEGIN 6 */
-  /* User can add his own implementation to report the file name and line
-     number, ex: printf("Wrong parameters value: file %s on line %d\r\n", file,
-     line) */
+  __disable_irq();
+  ECU_DebugPutStr("\r\n[CRASH] HAL assert_failed: ");
+  ECU_DebugPutStr(file != NULL ? (const char *)file : "?");
+  ECU_DebugPutStr(" line ");
+  ECU_DebugPutDec(line);
+  ECU_DebugPutStr("\r\n");
+  while (1) {
+  }
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */

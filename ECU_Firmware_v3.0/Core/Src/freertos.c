@@ -29,6 +29,7 @@
 #include "ecu_tasks.h"
 #include "ecu_types.h"
 #include "ecu_uart.h"
+#include "stm32f4xx_it.h"
 
 /* Declared in syscalls.c — initializes the thread-safe printf mutex */
 extern void printf_mutex_init(void);
@@ -119,17 +120,17 @@ void MX_FREERTOS_Init(void) {
 
   osThreadNew(VcuCommandDispatcherTask, NULL,
               &(osThreadAttr_t){.name = "VcuDispatcher",
-                                .stack_size = 1024,
+                                .stack_size = 2048,
                                 .priority = osPriorityHigh});
 
   osThreadNew(ActuatorControlTask, NULL,
               &(osThreadAttr_t){.name = "Actuators",
-                                .stack_size = 1024,
+                                .stack_size = 2048,
                                 .priority = osPriorityHigh});
 
   osThreadNew(TelemetryHeartbeatTask, NULL,
               &(osThreadAttr_t){.name = "Telemetry",
-                                .stack_size = 1024,
+                                .stack_size = 2048,
                                 .priority = osPriorityNormal});
 
   osThreadNew(VehicleLightingTask, NULL,
@@ -153,6 +154,23 @@ void MX_FREERTOS_Init(void) {
                                 .priority = osPriorityNormal});
 
   printf("FreeRTOS Tasks Initialized Successfully!\r\n");
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
+  (void)xTask;
+  taskDISABLE_INTERRUPTS();
+  ECU_DebugPutStr("\r\n[CRASH] FreeRTOS STACK OVERFLOW in task: ");
+  ECU_DebugPutStr(pcTaskName != NULL ? pcTaskName : "?");
+  ECU_DebugPutStr("\r\n");
+  for (;;) {
+  }
+}
+
+void vApplicationMallocFailedHook(void) {
+  taskDISABLE_INTERRUPTS();
+  ECU_DebugPutStr("\r\n[CRASH] FreeRTOS MALLOC FAILED!\r\n");
+  for (;;) {
+  }
 }
 /* USER CODE END Application */
 
